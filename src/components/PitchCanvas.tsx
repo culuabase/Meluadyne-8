@@ -484,20 +484,24 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   const getTransitionArcGeometry = useCallback(
     (a: PitchNote, b: PitchNote) => {
       const smoothPct = clamp(b.transitionSmoothPct ?? 0, 0, 100);
-      const aWidth = Math.max(12, (a.end - a.start) * pxPerSecond);
-      const bWidth = Math.max(12, (b.end - b.start) * pxPerSecond);
-      const pullA = Math.min(aWidth * 0.34, 2.5 + (smoothPct / 100) * Math.max(18, aWidth * 0.28));
-      const pullB = Math.min(bWidth * 0.34, 2.5 + (smoothPct / 100) * Math.max(18, bWidth * 0.28));
+      const s = Math.pow(smoothPct / 100, 1.45);
+      const aDur = Math.max(0.05, a.end - a.start);
+      const bDur = Math.max(0.05, b.end - b.start);
+      const aWidth = Math.max(12, aDur * pxPerSecond);
+      const bWidth = Math.max(12, bDur * pxPerSecond);
+      const maxSpanSec = 0.014 + s * 0.075;
+      const pullA = Math.min(aWidth * 0.24, Math.max(3, Math.min(aWidth * 0.24, maxSpanSec * pxPerSecond)));
+      const pullB = Math.min(bWidth * 0.24, Math.max(3, Math.min(bWidth * 0.24, maxSpanSec * pxPerSecond)));
       const ax = timeToScreenX(a.end) - pullA;
       const ay = midiToScreenY(a.targetMidi);
       const bx = timeToScreenX(b.start) + pullB;
       const by = midiToScreenY(b.targetMidi);
       const midX = (ax + bx) * 0.5;
-      // Tight natural transition at default 20%; soft sweeping glide when dragged up toward 100%
-      const tension = 0.04 + (smoothPct / 100) * 0.38;
-      const c1x = ax + (bx - ax) * (0.5 - tension * 0.65);
-      const c2x = bx - (bx - ax) * (0.5 - tension * 0.65);
-      return { ax, ay, bx, by, midX, c1x, c2x, smoothPct };
+      const midY = (ay + by) * 0.5;
+      const tension = 0.06 + s * 0.32;
+      const c1x = ax + (bx - ax) * (0.5 - tension * 0.6);
+      const c2x = bx - (bx - ax) * (0.5 - tension * 0.6);
+      return { ax, ay, bx, by, midX, midY, c1x, c2x, pullA, pullB, smoothPct };
     },
     [midiToScreenY, pxPerSecond, timeToScreenX]
   );
@@ -513,16 +517,16 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         if (a.isGap || b.isGap || a.isSibilant || b.isSibilant) continue;
         if (b.start - a.end > 0.28) continue;
         const { ax, ay, bx, by, c1x, c2x } = getTransitionArcGeometry(a, b);
-        if (x < Math.min(ax, bx) - 10 || x > Math.max(ax, bx) + 10) continue;
-        for (let s = 0; s <= 18; s++) {
-          const t = s / 18;
-          // Only activate transition tool in the MIDDLE section between the two notes (avoid misclicks near note heads/tails)
-          if (t < 0.3 || t > 0.7) continue;
+        if (x < Math.min(ax, bx) - 12 || x > Math.max(ax, bx) + 12) continue;
+        for (let s = 0; s <= 20; s++) {
+          const t = s / 20;
+          // Comfortable middle hit zone without interfering with note head/tail drags
+          if (t < 0.22 || t > 0.78) continue;
           const u = 1 - t;
           const px = u * u * u * ax + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * bx;
           const py = u * u * u * ay + 3 * u * u * t * ay + 3 * u * t * t * by + t * t * t * by;
           const dSq = (x - px) ** 2 + (y - py) ** 2;
-          if (dSq <= 10 * 10 && (!best || dSq < best.distSq)) {
+          if (dSq <= 11 * 11 && (!best || dSq < best.distSq)) {
             best = { leftNote: a, rightNote: b, distSq: dSq };
           }
         }
@@ -1191,53 +1195,104 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       ctx.restore();
     }
 
-    // 5. Draw Glowing Golden-Yellow Pitch Transition Arcs between adjacent notes (Pitch tool only!)
+    // 5. Draw Sleek Golden-Yellow Pitch Transition Arcs between adjacent notes (Pitch tool only!)
     if (tool === 'pitch') {
+      const activeTransId =
+        dragRef.current && dragRef.current.kind === 'transition-smooth' ? dragRef.current.primaryId : null;
       for (let i = 0; i < sorted.length - 1; i++) {
         const a = sorted[i];
         const b = sorted[i + 1];
         if (a.isGap || b.isGap || a.isSibilant || b.isSibilant) continue;
         if (b.start - a.end > 0.28) continue;
 
-        const { ax, ay, bx, by, c1x, c2x } = getTransitionArcGeometry(a, b);
-        const isTransHovered = hoveredTransitionId === b.id;
+        const { ax, ay, bx, by, midX, midY, c1x, c2x, smoothPct } = getTransitionArcGeometry(a, b);
+        const isTransActive = activeTransId === b.id;
+        const isTransHovered = hoveredTransitionId === b.id || isTransActive;
 
-        // Soft warm outer orange glow (brighter when hovered with Pitch tool!)
         ctx.save();
+        // While hovering or dragging, gently tint the exact localized boundary window affected
+        if (isTransHovered) {
+          const seamX = (timeToScreenX(a.end) + timeToScreenX(b.start)) * 0.5;
+          const zoneTop = Math.min(ay, by) - Math.max(12, pxPerSemitone * 0.72);
+          const zoneBot = Math.max(ay, by) + Math.max(12, pxPerSemitone * 0.72);
+          ctx.fillStyle = isTransActive ? 'rgba(255, 200, 60, 0.14)' : 'rgba(255, 200, 60, 0.08)';
+          ctx.fillRect(ax, zoneTop, Math.max(2, bx - ax), zoneBot - zoneTop);
+          ctx.strokeStyle = 'rgba(255, 200, 60, 0.35)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([2, 2]);
+          ctx.beginPath();
+          ctx.moveTo(seamX, zoneTop);
+          ctx.lineTo(seamX, zoneBot);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        // Subtle warm outer glow (stays calm at idle, brightens smoothly on hover/drag)
         ctx.strokeStyle = isBypassed
-          ? 'rgba(120, 165, 220, 0.4)'
+          ? 'rgba(120, 165, 220, 0.35)'
           : isTransHovered
-            ? 'rgba(255, 200, 50, 0.92)'
-            : 'rgba(255, 165, 36, 0.55)';
-        ctx.lineWidth = isTransHovered ? 8.5 : 5.5;
+            ? 'rgba(255, 200, 50, 0.85)'
+            : smoothPct > 0
+              ? 'rgba(255, 175, 42, 0.52)'
+              : 'rgba(255, 165, 36, 0.32)';
+        ctx.lineWidth = isTransHovered ? 7.5 : smoothPct > 0 ? 4.8 : 3.6;
         ctx.lineCap = 'round';
         ctx.beginPath();
         ctx.moveTo(ax, ay);
         ctx.bezierCurveTo(c1x, ay, c2x, by, bx, by);
         ctx.stroke();
 
-        // Crisp glowing yellow inner filament
-        ctx.strokeStyle = isBypassed ? '#8ec0f0' : isTransHovered ? '#fff9c4' : '#ffea4a';
-        ctx.lineWidth = isTransHovered ? 2.6 : 2.0;
+        // Crisp inner golden filament
+        ctx.strokeStyle = isBypassed
+          ? '#8ec0f0'
+          : isTransHovered
+            ? '#fff9c4'
+            : smoothPct > 0
+              ? '#ffea5e'
+              : 'rgba(255, 230, 105, 0.72)';
+        ctx.lineWidth = isTransHovered ? 2.4 : smoothPct > 0 ? 1.9 : 1.4;
         ctx.beginPath();
         ctx.moveTo(ax, ay);
         ctx.bezierCurveTo(c1x, ay, c2x, by, bx, by);
         ctx.stroke();
 
-        // Subtle glowing anchor dots inside blob edges (highlighted on hover like Melodyne!)
+        // Clean anchor dots hugging the exact boundary endpoints
         ctx.fillStyle = isBypassed
           ? 'rgba(142,192,240,0.55)'
           : isTransHovered
             ? '#fff3a1'
-            : 'rgba(255, 210, 75, 0.48)';
+            : smoothPct > 0
+              ? 'rgba(255, 218, 92, 0.75)'
+              : 'rgba(255, 210, 75, 0.38)';
         ctx.beginPath();
-        ctx.arc(ax, ay, isTransHovered ? 5.2 : 4.2, 0, Math.PI * 2);
-        ctx.arc(bx, by, isTransHovered ? 5.2 : 4.2, 0, Math.PI * 2);
+        ctx.arc(ax, ay, isTransHovered ? 4.6 : 3.0, 0, Math.PI * 2);
+        ctx.arc(bx, by, isTransHovered ? 4.6 : 3.0, 0, Math.PI * 2);
         ctx.fill();
         if (isTransHovered) {
           ctx.strokeStyle = '#6b3a00';
-          ctx.lineWidth = 1.1;
+          ctx.lineWidth = 1.0;
           ctx.stroke();
+
+          // Tiny percentage badge when hovering (full tooltip handles active drag)
+          if (!isTransActive) {
+            const label = `${Math.round(smoothPct)}%`;
+            ctx.font = '600 9.5px "Inter", sans-serif';
+            const bw = Math.ceil(ctx.measureText(label).width) + 10;
+            const bh = 15;
+            const lx = midX - bw * 0.5;
+            const ly = Math.max(RULER_HEIGHT + 3, midY - bh - 8);
+            ctx.fillStyle = 'rgba(23, 25, 31, 0.86)';
+            ctx.fillRect(lx, ly, bw, bh);
+            ctx.strokeStyle = 'rgba(255, 200, 60, 0.8)';
+            ctx.lineWidth = 1;
+            ctx.strokeRect(lx + 0.5, ly + 0.5, bw - 1, bh - 1);
+            ctx.fillStyle = '#fff3b0';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(label, midX, ly + bh * 0.5 + 0.5);
+            ctx.textAlign = 'start';
+            ctx.textBaseline = 'alphabetic';
+          }
         }
         ctx.restore();
       }
@@ -2839,10 +2894,15 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         }
 
         if (drag.kind === 'transition-smooth') {
+          if (Math.abs(dy) < 3 && !drag.hasMutated) return note;
           drag.hasMutated = true;
           const basePct = init.transitionSmoothPct ?? 0;
-          const nextPct = clamp(Math.round(basePct + dy * 1.15 - dx * 0.25), 0, 100);
-          const mappedMs = Math.round(6 + (nextPct / 100) * 86);
+          // Gentle precision vertical sensitivity (Alt = ultra-fine) so pitch curves are never accidentally ruined
+          const sens = fine ? 0.14 : 0.38;
+          const effDy = dy > 0 ? Math.max(0, dy - 3) : Math.min(0, dy + 3);
+          const nextPct = clamp(Math.round(basePct + effDy * sens), 0, 100);
+          // Keep audio boundary crossfade crisp (6..38ms) instead of blurring up to 92ms
+          const mappedMs = Math.round(6 + (nextPct / 100) * 32);
           return { ...note, transitionSmoothPct: nextPct, transitionMs: mappedMs };
         }
 
@@ -2866,11 +2926,11 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           });
         } else if (drag.kind === 'transition-smooth') {
           const pct = p.transitionSmoothPct ?? 0;
-          const desc = pct === 0 ? 'Tắt' : pct <= 20 ? 'Gắt' : pct >= 82 ? 'Mềm mượt' : 'Tự nhiên';
+          const desc = pct === 0 ? 'Tắt' : pct <= 30 ? 'Nhẹ' : pct <= 70 ? 'Tự nhiên' : 'Mềm mượt';
           setDragLabel({
             x: x + 16,
             y: y - 22,
-            text: `Chuyển nốt: ${pct}% (${desc} · ${p.transitionMs}ms)`,
+            text: `Chuyển nốt: ${pct}% (${desc} · ${p.transitionMs}ms)${fine ? ' [Fine]' : ''}`,
           });
         } else if (drag.kind === 'modulation') {
           setDragLabel({ x: x + 16, y: y - 20, text: `Vibrato ${p.modulationPct}%` });

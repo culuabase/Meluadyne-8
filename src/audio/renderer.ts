@@ -333,6 +333,7 @@ function evaluateBoundaryGlideSemitones(
   nextNote?: PitchNote | null
 ): number {
   let glide = 0;
+  const noteDur = Math.max(0.05, note.end - note.start);
   const hasPrev = Boolean(
     prevNote &&
       note.start - prevNote.end >= -0.05 &&
@@ -346,16 +347,21 @@ function evaluateBoundaryGlideSemitones(
       Math.abs(nextNote.targetMidi - note.targetMidi) <= 12
   );
 
-  // Incoming transition from previous adjacent note (default 0% = off)
+  // Incoming transition from previous adjacent note (default 0% = off).
+  // Kept strictly localized to the note boundary (14..89ms max) with a gentle non-linear curve
+  // so sustained bodies, scoops, and vibrato remain completely intact!
   if (hasPrev && prevNote) {
     const smoothPct = clamp(note.transitionSmoothPct ?? 0, 0, 100);
-    if (smoothPct > 1) {
-      const maxSpan = hasNext ? 0.36 : 0.45;
-      const span = Math.min(maxSpan, 0.02 + (smoothPct / 100) * 0.28);
-      if (tNorm < span) {
+    if (smoothPct > 0.5) {
+      const s = Math.pow(smoothPct / 100, 1.45);
+      const maxSpanFrac = hasNext ? 0.22 : 0.26;
+      const maxSpanSec = 0.014 + s * 0.075;
+      const span = Math.min(maxSpanFrac, maxSpanSec / noteDur);
+      if (span > 0.002 && tNorm < span) {
         const u = tNorm / span;
-        const ease = 0.5 * (1 + Math.cos(u * Math.PI));
-        const weight = (smoothPct / 100) * 0.5;
+        const cosEase = 0.5 * (1 + Math.cos(u * Math.PI));
+        const ease = cosEase * cosEase;
+        const weight = s * 0.36;
         const targetEnd = note.targetMidi + (prevNote.targetMidi - note.targetMidi) * weight;
         const lo = Math.min(note.targetMidi, prevNote.targetMidi);
         const hi = Math.max(note.targetMidi, prevNote.targetMidi);
@@ -367,13 +373,16 @@ function evaluateBoundaryGlideSemitones(
   // Outgoing transition into next adjacent note (default 0% = off)
   if (hasNext && nextNote) {
     const smoothPct = clamp(nextNote.transitionSmoothPct ?? 0, 0, 100);
-    if (smoothPct > 1) {
-      const maxSpan = hasPrev ? 0.36 : 0.45;
-      const span = Math.min(maxSpan, 0.02 + (smoothPct / 100) * 0.28);
-      if (tNorm > 1 - span) {
+    if (smoothPct > 0.5) {
+      const s = Math.pow(smoothPct / 100, 1.45);
+      const maxSpanFrac = hasPrev ? 0.22 : 0.26;
+      const maxSpanSec = 0.014 + s * 0.075;
+      const span = Math.min(maxSpanFrac, maxSpanSec / noteDur);
+      if (span > 0.002 && tNorm > 1 - span) {
         const u = (1 - tNorm) / span;
-        const ease = 0.5 * (1 + Math.cos(u * Math.PI));
-        const weight = (smoothPct / 100) * 0.5;
+        const cosEase = 0.5 * (1 + Math.cos(u * Math.PI));
+        const ease = cosEase * cosEase;
+        const weight = s * 0.36;
         const targetEnd = note.targetMidi + (nextNote.targetMidi - note.targetMidi) * weight;
         const lo = Math.min(note.targetMidi, nextNote.targetMidi);
         const hi = Math.max(note.targetMidi, nextNote.targetMidi);
