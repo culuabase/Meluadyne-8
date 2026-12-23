@@ -1,0 +1,99 @@
+# MeLửa-dyne studio — AI Handoff Guide
+
+> **Current Version**: `v1.2.14`  
+> **Plugin Code**: `ML35`  
+> **Bundle Slug**: `v1214`  
+> **Repository**: `https://github.com/culuabase/Meluadyne-7`
+
+Use this file to resume work seamlessly with **any** AI assistant. Read this before editing code.
+
+---
+
+## 1. Project Overview
+
+**MeLửa-dyne studio (ToneBlob)** is an offline browser-based Melodyne-style monophonic vocal pitch editor (React 19 + Vite + TypeScript + Tailwind v4 + Web Audio API) paired with a C++ JUCE **ARA2 VST3** plugin build pipeline (for Cubase).
+
+### Core Rules & Invariants
+1. **Package manager**: Use **npm** only (do NOT commit `bun.lock` or `yarn.lock`).
+2. **Dev server**: Runs on port `3000` (`0.0.0.0`) via `vite --port=3000 --host=0.0.0.0`.
+3. **100% Offline Audio Analysis**: All pitch detection runs locally in a Web Worker (`src/audio/pitchWorker.ts` → `src/audio/pitchDetector.ts`). Never send audio to external servers.
+4. **Dual C++ Trees Must Stay Synced**: `Source/` and `vst3/Source/` must stay **identical** (especially `PitchEngine.cpp`, because `src/utils/vstExporter.ts` bundles `vst3/Source/*?raw`).
+5. **Version Sync**: Always bump versions using:
+   ```bash
+   npm run bump
+   ```
+   (or `node scripts/bump-version.mjs --minor` / `--set X.Y.Z`).
+   It automatically updates:
+   - `CMakeLists.txt` & `vst3/CMakeLists.txt` (`VERSION`, `PLUGIN_CODE`, `BUNDLE_ID`)
+   - `Source/PluginEditor.cpp` & `vst3/Source/PluginEditor.cpp`
+   - `build_windows.bat`, `vst3/build_windows.bat`, `build_macos.sh`, `vst3/build_macos.sh`
+   - `README_GITHUB_BUILD.md`, `vst3/README_GITHUB_BUILD.md`
+   - `package.json`
+   - `src/utils/vstExporter.ts` (`LATEST_VST_VERSION`, `LATEST_PLUGIN_CODE`)
+   - `.github/workflows/build-ara-vst3.yml`
+   - `src/components/MelodyneMenuBar.tsx`
+   - `public/sw.js` (`CACHE_NAME`)
+   - `AI_HANDOFF.md` (`Current Version`, `Plugin Code`, `Bundle Slug`)
+
+---
+
+## 2. Key File Map
+
+| Path | Responsibility |
+| --- | --- |
+| `src/types/pitch.ts` | Core types: `PitchNote` (incl. `isSibilant` and `isGap`), `PitchContourPoint`, `VibratoParams`, `CustomCurveNode` |
+| `src/audio/pitchDetector.ts` | YIN + Viterbi pitch tracking, vibrato-safe online segmentation, `mergeVibratoAndSustainedSegments` coalescing pass, Gaussian contour smoothing, sibilant wings, blank gap blobs (`isGap: true`), stitcher |
+| `src/audio/pitchWorker.ts` | Web Worker wrapper around `analyzeMonoSamples` |
+| `src/audio/renderer.ts` | Offline WSOLA/PSOLA synthesis, `evaluateDisplayedMidi`, `evaluateNotePitchOffset`, `sampleSibilantMask`, tail vibrato, custom curve evaluation |
+| `src/components/PitchCanvas.tsx` | High-DPI HTML5 Canvas piano-roll, organic thermal blobs, blue out-of-scale blobs, gray sibilant blobs with purple zebra stripes, translucent neutral blank gap blobs (`isGap`), unclipped rust-crimson pitch curve with white halo, Vovious freehand curve editor, split/merge seams |
+| `src/App.tsx` | Main state, undo/redo history, macros (Pitch, Time, Leveling), split/merge, audio import/record/demo/WAV export, VST3 export modal |
+| `src/utils/musicTheory.ts` | Scale definitions, snapping, Krumhansl-Schmuckler `detectKeyAndScale` |
+| `src/utils/vstExporter.ts` | In-browser JSZip exporter bundling `vst3/` C++ source + GitHub Actions workflow |
+| `src/components/MelodyneMenuBar.tsx` | Top menu bar with `MeLửa-dyne studio` logo and version badge |
+| `Source/PitchEngine.cpp` & `vst3/Source/PitchEngine.cpp` | C++ JUCE ARA2 offline pitch engine mirroring `src/audio/pitchDetector.ts` |
+| `scripts/bump-version.mjs` | Automated semver + `PLUGIN_CODE` + `BUNDLE_ID` updater across Web, VST3, SW, CI, and this handoff file |
+
+---
+
+## 3. Blob Types & Invariants
+
+Every `PitchNote` falls into one of three categories:
+1. **Voiced Note** (`!isSibilant && !isGap`): Thermal magenta/orange/yellow blob (or blue when out-of-scale). Shows rust-crimson pitch curve (broken inside purple-striped `sibilantMask` zones). Participates in pitch/scale/key detection, macros, transpose, vibrato, and golden transition arcs.
+2. **Sibilant / Breath** (`isSibilant && !isGap`): Gray blob with purple vertical stripes. No pitch curve, unshifted playback (`pitchRatio = 1.0`), controllable via sibilant gain.
+3. **Blank / Empty Gap** (`isGap === true`): Calm translucent neutral slate blob spanning uncovered clip regions `>= 30ms` (leading, internal, trailing). Shows real low-level waveform peaks, **NO** pitch curve, **NO** purple stripes, **NO** out-of-scale coloring, **NO** pitch-target box, **NO** transition arcs. Unshifted passthrough in `renderer.ts`. Ignored by `detectKeyAndScale`, pitch macros, transpose, snap, flatten/restore, and vibrato.
+
+---
+
+## 4. Changelog (Recent Sessions)
+
+### v1.2.14 (2026-12-22)
+- **Synced full coalescing pass & `isGap` blank blobs to C++ VST3** (`Source/PitchEngine.h`, `Source/PitchEngine.cpp`, `Source/AraDocument.cpp`, `Source/PluginEditor.cpp`, mirrored identically to `vst3/Source/`):
+  - Added `bool isGap = false;` to `NoteBlob` and bumped `AraDocument` stream version to `3` (backward-compatible with v1/v2).
+  - Implemented the 14-pass vibrato/trill/sustained-wobble coalescing pass (Rule 2a triplet, Rule 1 micro-split, Rule 2b short oscillating cluster, Rule 3 sustained+wobble tail/head) with unvoiced frame bridge interpolation, relaxed spike tolerances, and 320 pts/note contour cap.
+  - Added `isGap` blank-blob emission for uncovered clip regions `>= 30ms` with low-level peaks, full exclusion from pitch/scale/key/macro/merge/transition logic, and neutral slate rendering.
+- **Added Vibrato Cohesion / Note Separation sensitivity slider** (`0..100`, default `50`) in `MelodyneMenuBar.tsx` → **Algorithm** menu (`Giữ rung / Tách nốt` + `Áp dụng & phân tích lại`), persisted in `localStorage` and wired through `pitchWorker.ts` → `pitchDetector.ts` (`AnalysisOptions`).
+- **Added hover tooltip for `isGap` blank blobs**: `"Khoảng trống (không cao độ)"` in both Web (`src/components/PitchCanvas.tsx`) and C++ (`Source/PluginEditor.cpp` / `vst3/Source/PluginEditor.cpp`).
+
+### v1.2.13 (2026-12-22)
+- **Imported repo** from `https://github.com/culuabase/Meluadyne-2` into AI Studio (removed `bun.lock`, verified npm deps).
+- **Fixed over-segmented vibrato & sustained passages ("chỗ ngân")** in `src/audio/pitchDetector.ts`:
+  - Added `isLocalVibrato()` slope-reversal detection and energy-aware `jumpThresh` / `confirmNeeded` in online segmentation (prevents chopping sung vibrato every 20ms).
+  - Added iterative `mergeVibratoAndSustainedSegments` coalescing pass before contour generation: merges micro-splits, oscillating `A-B-C` triplets, short vibrato fragment clusters, and sustained+wobble tails while interpolating tiny unvoiced frame bridges seamlessly (keeps real melody steps between long steady notes separate).
+- **Improved pitch curve fidelity**:
+  - Relaxed 7-tap outlier killer (`0.95 → 1.25 st`), edge spike guard (`1.6 → 1.8 st`), and soft ceiling (`3.2 → 3.8 st`).
+  - Tuned zero-phase Gaussian smoothing from `18ms → 13.5ms` sigma for silky, true-amplitude vibrato curves.
+  - Increased contour sampling resolution (`240 → 320` points/note).
+  - Tightened `drawSingleCurvePath` seam bridging in `src/components/PitchCanvas.tsx` to skip ugly vertical cliffs on hard cuts.
+- **Added blank gap blobs (`isGap: true`)** for empty/unvoiced regions inside the clip (`>= 30ms`) with neutral translucent slate rendering, real quiet waveform envelope, zero pitch curve, zero sibilant stripes, and full bypass/exclusion across `renderer.ts`, `PitchCanvas.tsx`, `musicTheory.ts`, and `App.tsx`.
+- **Synced C++ VST3 engine** (`Source/PitchEngine.cpp` & `vst3/Source/PitchEngine.cpp`) with the vibrato-safe online segmentation thresholds and `13.5ms` Gaussian curve smoothing.
+- **Added AI handoff guide** (`AI_HANDOFF.md` + `AGENTS.md`) wired into `scripts/bump-version.mjs` so version bumps auto-sync here too.
+
+### v1.2.12 (prior)
+- Zoom left/right direction fix, hold-to-audition, `Nốt gốc` toggle, golden transition arc `30%–70%` hit area, Krumhansl-Schmuckler key detection, `MeLửa-dyne studio` logo, localStorage/PropertiesFile persistence, non-rippling Time Tool, Split tool `Gộp` merge hover.
+
+---
+
+## 5. Next Ideas / Open Backlog for Future AI
+- Wire the `separationSensitivity` slider (`0..100`) into the C++ JUCE editor/plugin parameters so Cubase ARA2 users can adjust vibrato cohesion vs melisma separation identically to the Web editor.
+- Verify the C++ ARA2 VST3 build on Windows GitHub Actions after pushing/syncing to `https://github.com/culuabase/Meluadyne-7` (auto-sync & version bump workflow preserved in `.github/workflows/build-ara-vst3.yml`).
+- Run `npm run lint`, `npm run build`, and `npm run bump` after any feature change.
