@@ -79,6 +79,10 @@ public:
 
     static std::vector<NoteBlob> analyzeOfflineClip(const float* samples, int64_t numSamples, double sampleRate);
     static void stitchConnectedNotes(std::vector<NoteBlob>& blobs, double sampleRate, bool syncOrigBounds = true) noexcept;
+    static void resliceAdjacentNotes(const NoteBlob& leftInit, const NoteBlob& rightInit,
+                                     int64_t requestedTimelineSplit, double sampleRate,
+                                     NoteBlob& outLeft, NoteBlob& outRight,
+                                     int64_t minDurSamples = 0) noexcept;
     static void evaluateClipCorrectionAt(const std::vector<NoteBlob>& notes, int64_t samplePos, double sampleRate,
                                          float& outShift, float& outFormant, float& outGain) noexcept;
 

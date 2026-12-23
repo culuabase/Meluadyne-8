@@ -152,53 +152,61 @@ float OfflinePitchEngine::evaluateDisplayedMidi(const NoteBlob& b, float tNorm, 
         pitchOffset += evaluateTailVibrato(b, ct, sr);
     }
 
-    // Optional manual transition smooth (default 0% = off, strictly bounded between adjacent note targets with zero overshoot)
+    // Optional manual transition smooth (default 0% = off).
+    // Strictly localized to the boundary (8..54ms max, <= 20% of note, <= 22% pull)
+    // so sustained note bodies, scoops, and vibrato never get distorted!
     float finalMidi = b.targetMidi + pitchOffset;
     float glide = 0.0f;
+    const double noteDurSec = std::max(0.05, static_cast<double>(std::max<int64_t>(1, b.endSample - b.startSample)) / sr);
     const bool hasPrev = prevNote != nullptr
+        && !prevNote->isGap && !prevNote->isSibilant && !b.isGap && !b.isSibilant
         && (static_cast<double>(b.startSample - prevNote->endSample) / sr >= -0.05)
         && (static_cast<double>(b.startSample - prevNote->endSample) / sr <= 0.12)
         && std::abs(prevNote->targetMidi - b.targetMidi) <= 12.0f;
     const bool hasNext = nextNote != nullptr
+        && !nextNote->isGap && !nextNote->isSibilant && !b.isGap && !b.isSibilant
         && (static_cast<double>(nextNote->startSample - b.endSample) / sr >= -0.05)
         && (static_cast<double>(nextNote->startSample - b.endSample) / sr <= 0.12)
         && std::abs(nextNote->targetMidi - b.targetMidi) <= 12.0f;
 
     if (hasPrev) {
         const float sm = std::clamp(b.transitionSmoothPct, 0.0f, 100.0f);
-        if (sm > 1.0f) {
-            const float maxSpan = hasNext ? 0.36f : 0.45f;
-            const float span = std::min(maxSpan, 0.02f + (sm / 100.0f) * 0.28f);
-            if (ct < span) {
-                const float ease = 0.5f * (1.0f + std::cos((ct / span) * kPi));
-                const float weight = (sm / 100.0f) * 0.5f;
+        if (sm > 0.5f) {
+            const float s = std::pow(sm / 100.0f, 1.65f);
+            const float maxSpanFrac = hasNext ? 0.16f : 0.20f;
+            const double maxSpanSec = 0.008 + static_cast<double>(s) * 0.046;
+            const float span = std::min(maxSpanFrac, static_cast<float>(maxSpanSec / noteDurSec));
+            if (span > 0.002f && ct < span) {
+                const float cosEase = 0.5f * (1.0f + std::cos((ct / span) * kPi));
+                const float ease = std::pow(std::max(0.0f, cosEase), 2.2f);
+                const float weight = s * 0.22f;
                 const float targetEnd = b.targetMidi + (prevNote->targetMidi - b.targetMidi) * weight;
                 const float lo = std::min(b.targetMidi, prevNote->targetMidi);
                 const float hi = std::max(b.targetMidi, prevNote->targetMidi);
-                const float blended = b.targetMidi + (std::clamp(targetEnd, lo, hi) - b.targetMidi) * ease;
-                glide += (blended - b.targetMidi);
+                glide += (std::clamp(targetEnd, lo, hi) - b.targetMidi) * ease;
             }
         }
     }
     if (hasNext) {
         const float sm = std::clamp(nextNote->transitionSmoothPct, 0.0f, 100.0f);
-        if (sm > 1.0f) {
-            const float maxSpan = hasPrev ? 0.36f : 0.45f;
-            const float span = std::min(maxSpan, 0.02f + (sm / 100.0f) * 0.28f);
-            if (ct > 1.0f - span) {
-                const float ease = 0.5f * (1.0f + std::cos(((1.0f - ct) / span) * kPi));
-                const float weight = (sm / 100.0f) * 0.5f;
+        if (sm > 0.5f) {
+            const float s = std::pow(sm / 100.0f, 1.65f);
+            const float maxSpanFrac = hasPrev ? 0.16f : 0.20f;
+            const double maxSpanSec = 0.008 + static_cast<double>(s) * 0.046;
+            const float span = std::min(maxSpanFrac, static_cast<float>(maxSpanSec / noteDurSec));
+            if (span > 0.002f && ct > 1.0f - span) {
+                const float cosEase = 0.5f * (1.0f + std::cos(((1.0f - ct) / span) * kPi));
+                const float ease = std::pow(std::max(0.0f, cosEase), 2.2f);
+                const float weight = s * 0.22f;
                 const float targetEnd = b.targetMidi + (nextNote->targetMidi - b.targetMidi) * weight;
                 const float lo = std::min(b.targetMidi, nextNote->targetMidi);
                 const float hi = std::max(b.targetMidi, nextNote->targetMidi);
-                const float blended = b.targetMidi + (std::clamp(targetEnd, lo, hi) - b.targetMidi) * ease;
-                glide += (blended - b.targetMidi);
+                glide += (std::clamp(targetEnd, lo, hi) - b.targetMidi) * ease;
             }
         }
     }
 
     if (glide != 0.0f) {
-        // Blend smoothly without adding double-amplitude spikes over contour
         const float minBound = std::min(finalMidi, (hasPrev ? prevNote->targetMidi : finalMidi));
         const float maxBound = std::max(finalMidi, (hasPrev ? prevNote->targetMidi : finalMidi));
         const float minBound2 = std::min(minBound, (hasNext ? nextNote->targetMidi : minBound));
@@ -250,6 +258,227 @@ void OfflinePitchEngine::stitchConnectedNotes(std::vector<NoteBlob>& blobs, doub
             }
         }
     }
+}
+
+void OfflinePitchEngine::resliceAdjacentNotes(const NoteBlob& leftInit, const NoteBlob& rightInit,
+                                              int64_t requestedTimelineSplit, double sampleRate,
+                                              NoteBlob& outLeft, NoteBlob& outRight,
+                                              int64_t minDurSamples) noexcept {
+    const double sr = std::max(8000.0, sampleRate);
+    const int64_t totalStart = std::min(leftInit.startSample, rightInit.startSample);
+    const int64_t totalEnd = std::max(leftInit.endSample, rightInit.endSample);
+    const int64_t totalSpan = std::max<int64_t>(256, totalEnd - totalStart);
+    const int64_t defaultMin = std::max<int64_t>(128, static_cast<int64_t>(sr * 0.04));
+    const int64_t safeMin = std::min<int64_t>(minDurSamples > 0 ? minDurSamples : defaultMin, (totalSpan * 2) / 5);
+    const int64_t splitSample = std::clamp(requestedTimelineSplit, totalStart + safeMin, totalEnd - safeMin);
+
+    const int64_t oldSplit = leftInit.endSample + (rightInit.startSample - leftInit.endSample) / 2;
+    const int64_t oldOrigSplit = leftInit.origEndSample + (rightInit.origStartSample - leftInit.origEndSample) / 2;
+
+    int64_t splitOrig = splitSample;
+    if (splitSample <= oldSplit) {
+        const double denom = std::max(1.0, static_cast<double>(oldSplit - leftInit.startSample));
+        const double u = std::clamp(static_cast<double>(splitSample - leftInit.startSample) / denom, 0.0, 1.0);
+        splitOrig = leftInit.origStartSample + static_cast<int64_t>(std::llround(u * static_cast<double>(oldOrigSplit - leftInit.origStartSample)));
+    } else {
+        const double denom = std::max(1.0, static_cast<double>(rightInit.endSample - oldSplit));
+        const double u = std::clamp(static_cast<double>(splitSample - oldSplit) / denom, 0.0, 1.0);
+        splitOrig = oldOrigSplit + static_cast<int64_t>(std::llround(u * static_cast<double>(rightInit.origEndSample - oldOrigSplit)));
+    }
+
+    auto resampleSeries = [](const std::vector<float>& src, int buckets, float fallback) -> std::vector<float> {
+        std::vector<float> out(static_cast<size_t>(buckets), fallback);
+        if (src.empty()) return out;
+        if (src.size() == 1) { std::fill(out.begin(), out.end(), src[0]); return out; }
+        for (int i = 0; i < buckets; ++i) {
+            const float u = buckets > 1 ? static_cast<float>(i) / static_cast<float>(buckets - 1) : 0.0f;
+            const float f = u * static_cast<float>(src.size() - 1);
+            const size_t i0 = static_cast<size_t>(f);
+            const size_t i1 = std::min(src.size() - 1, i0 + 1);
+            const float fr = f - static_cast<float>(i0);
+            out[static_cast<size_t>(i)] = src[i0] * (1.0f - fr) + src[i1] * fr;
+        }
+        return out;
+    };
+
+    // If either side is a neutral gap blob, slide ONLY the shared boundary cleanly without mixing
+    // the gap's dummy lane MIDI into the voiced/sibilant note's pitch or contour.
+    if (leftInit.isGap != rightInit.isGap) {
+        outLeft = leftInit;
+        outRight = rightInit;
+        outLeft.endSample = splitSample;
+        outLeft.origEndSample = std::max(outLeft.origStartSample + 1, splitOrig);
+        outRight.startSample = splitSample;
+        outRight.origStartSample = std::min(outRight.origEndSample - 1, splitOrig);
+        const int bL = std::clamp(static_cast<int>(std::round((static_cast<double>(outLeft.endSample - outLeft.startSample) / sr) * 48.0)), 12, 64);
+        const int bR = std::clamp(static_cast<int>(std::round((static_cast<double>(outRight.endSample - outRight.startSample) / sr) * 48.0)), 12, 64);
+        outLeft.envPeaks = resampleSeries(leftInit.envPeaks, bL, 0.28f);
+        outRight.envPeaks = resampleSeries(rightInit.envPeaks, bR, 0.28f);
+        return;
+    }
+
+    const double totalSpanD = static_cast<double>(totalSpan);
+    const float ratio = std::clamp(static_cast<float>(static_cast<double>(splitSample - totalStart) / totalSpanD), 0.001f, 0.999f);
+    const double durL = std::max(1.0, static_cast<double>(leftInit.endSample - leftInit.startSample));
+    const double durR = std::max(1.0, static_cast<double>(rightInit.endSample - rightInit.startSample));
+    const float leftEndFrac = std::clamp(static_cast<float>(static_cast<double>(leftInit.endSample - totalStart) / totalSpanD), 0.001f, 0.999f);
+    const float rightStartFrac = std::clamp(static_cast<float>(static_cast<double>(rightInit.startSample - totalStart) / totalSpanD), 0.001f, 0.999f);
+
+    // Combined contour in absolute MIDI so the pitch curve stays rock-solid while dragging!
+    struct AbsPt { float t; float midi; float amp; };
+    std::vector<AbsPt> absContour;
+    auto pushHalf = [&](const NoteBlob& n, int64_t t0Sample, double durSamples) {
+        const size_t cnt = n.contour.size();
+        const size_t pkCnt = n.envPeaks.size();
+        auto sampleAmp = [&](float u) -> float {
+            if (pkCnt == 0) return 0.6f;
+            if (pkCnt == 1) return n.envPeaks[0];
+            const float f = std::clamp(u, 0.0f, 1.0f) * static_cast<float>(pkCnt - 1);
+            const size_t i0 = static_cast<size_t>(f);
+            const size_t i1 = std::min(pkCnt - 1, i0 + 1);
+            return n.envPeaks[i0] * (1.0f - (f - static_cast<float>(i0))) + n.envPeaks[i1] * (f - static_cast<float>(i0));
+        };
+        if (cnt < 2) {
+            for (int k = 0; k < 2; ++k) {
+                const float u = static_cast<float>(k);
+                const float nt = static_cast<float>((static_cast<double>(t0Sample - totalStart) + u * durSamples) / totalSpanD);
+                if (absContour.empty() || nt > absContour.back().t + 1e-4f) {
+                    absContour.push_back({ nt, n.origMidi, sampleAmp(u) });
+                }
+            }
+            return;
+        }
+        for (size_t k = 0; k < cnt; ++k) {
+            const float u = static_cast<float>(k) / static_cast<float>(cnt - 1);
+            const float nt = static_cast<float>((static_cast<double>(t0Sample - totalStart) + u * durSamples) / totalSpanD);
+            if (absContour.empty() || nt > absContour.back().t + 1e-4f) {
+                absContour.push_back({ nt, n.origMidi + n.contour[k], sampleAmp(u) });
+            }
+        }
+    };
+    pushHalf(leftInit, leftInit.startSample, durL);
+    pushHalf(rightInit, rightInit.startSample, durR);
+    std::sort(absContour.begin(), absContour.end(), [](const AbsPt& a, const AbsPt& b) { return a.t < b.t; });
+
+    auto sampleAbs = [&](float tNorm) -> AbsPt {
+        if (absContour.empty()) return { tNorm, leftInit.origMidi, 0.6f };
+        if (tNorm <= absContour.front().t) return absContour.front();
+        if (tNorm >= absContour.back().t) return absContour.back();
+        for (size_t i = 0; i + 1 < absContour.size(); ++i) {
+            const auto& a = absContour[i];
+            const auto& b = absContour[i + 1];
+            if (tNorm >= a.t && tNorm <= b.t) {
+                const float u = (tNorm - a.t) / std::max(1e-6f, b.t - a.t);
+                return { tNorm, a.midi + (b.midi - a.midi) * u, a.amp + (b.amp - a.amp) * u };
+            }
+        }
+        return absContour.back();
+    };
+
+    auto sampleCombined = [&](const std::vector<float>& lArr, const std::vector<float>& rArr,
+                              float fillL, float fillR, float t0, float t1, int buckets) -> std::vector<float> {
+        auto evalAt = [&](float tn) -> float {
+            if (tn <= leftEndFrac) {
+                if (lArr.empty()) return fillL;
+                if (lArr.size() == 1) return lArr[0];
+                const float u = std::clamp(tn / leftEndFrac, 0.0f, 1.0f);
+                const float idx = u * static_cast<float>(lArr.size() - 1);
+                const size_t i0 = static_cast<size_t>(idx);
+                const size_t i1 = std::min(lArr.size() - 1, i0 + 1);
+                return lArr[i0] * (1.0f - (idx - static_cast<float>(i0))) + lArr[i1] * (idx - static_cast<float>(i0));
+            }
+            if (tn >= rightStartFrac) {
+                if (rArr.empty()) return fillR;
+                if (rArr.size() == 1) return rArr[0];
+                const float u = std::clamp((tn - rightStartFrac) / std::max(1e-4f, 1.0f - rightStartFrac), 0.0f, 1.0f);
+                const float idx = u * static_cast<float>(rArr.size() - 1);
+                const size_t i0 = static_cast<size_t>(idx);
+                const size_t i1 = std::min(rArr.size() - 1, i0 + 1);
+                return rArr[i0] * (1.0f - (idx - static_cast<float>(i0))) + rArr[i1] * (idx - static_cast<float>(i0));
+            }
+            return 0.0f;
+        };
+        std::vector<float> out(static_cast<size_t>(buckets), 0.0f);
+        for (int b = 0; b < buckets; ++b) {
+            const float u = buckets > 1 ? static_cast<float>(b) / static_cast<float>(buckets - 1) : 0.0f;
+            out[static_cast<size_t>(b)] = evalAt(t0 + (t1 - t0) * u);
+        }
+        return out;
+    };
+
+    struct AbsNode { float t; float midi; };
+    std::vector<AbsNode> absCustom;
+    if (leftInit.customCurve.size() >= 2 || rightInit.customCurve.size() >= 2) {
+        for (const auto& nd : leftInit.customCurve) {
+            absCustom.push_back({ static_cast<float>((static_cast<double>(leftInit.startSample - totalStart) + nd.t * durL) / totalSpanD), leftInit.targetMidi + nd.offset });
+        }
+        for (const auto& nd : rightInit.customCurve) {
+            absCustom.push_back({ static_cast<float>((static_cast<double>(rightInit.startSample - totalStart) + nd.t * durR) / totalSpanD), rightInit.targetMidi + nd.offset });
+        }
+        std::sort(absCustom.begin(), absCustom.end(), [](const AbsNode& a, const AbsNode& b) { return a.t < b.t; });
+    }
+
+    const float leftShift = leftInit.targetMidi - leftInit.origMidi;
+    const float rightShift = rightInit.targetMidi - rightInit.origMidi;
+    const bool hasAnyMask = !leftInit.sibilantMask.empty() || !rightInit.sibilantMask.empty();
+
+    auto buildSide = [&](bool isLeft) -> NoteBlob {
+        NoteBlob nb = isLeft ? leftInit : rightInit;
+        const float shift = isLeft ? leftShift : rightShift;
+        const float t0 = isLeft ? 0.0f : ratio;
+        const float t1 = isLeft ? ratio : 1.0f;
+        const float sideSpan = std::max(1e-4f, t1 - t0);
+        nb.startSample = isLeft ? totalStart : splitSample;
+        nb.endSample = isLeft ? splitSample : totalEnd;
+        nb.origStartSample = isLeft ? leftInit.origStartSample : splitOrig;
+        nb.origEndSample = isLeft ? splitOrig : rightInit.origEndSample;
+
+        const double sideSec = std::max(0.01, static_cast<double>(nb.endSample - nb.startSample) / sr);
+        const int contN = std::clamp(static_cast<int>(std::round(sideSec * 180.0)), 16, 260);
+        std::vector<AbsPt> sampled(static_cast<size_t>(contN));
+        double wSum = 0.0, mSum = 0.0;
+        for (int k = 0; k < contN; ++k) {
+            const float u = contN > 1 ? static_cast<float>(k) / static_cast<float>(contN - 1) : 0.0f;
+            const AbsPt pt = sampleAbs(t0 + sideSpan * u);
+            sampled[static_cast<size_t>(k)] = pt;
+            const double w = std::max(0.15, static_cast<double>(pt.amp * pt.amp));
+            wSum += w;
+            mSum += static_cast<double>(pt.midi) * w;
+        }
+        const float newOrigMidi = wSum > 0.0 ? static_cast<float>(mSum / wSum) : nb.origMidi;
+        nb.origMidi = newOrigMidi;
+        nb.targetMidi = newOrigMidi + shift;
+        nb.contour.resize(static_cast<size_t>(contN));
+        for (int k = 0; k < contN; ++k) {
+            nb.contour[static_cast<size_t>(k)] = std::clamp(sampled[static_cast<size_t>(k)].midi - newOrigMidi, -18.0f, 18.0f);
+        }
+
+        const int buckets = std::clamp(static_cast<int>(std::round(sideSec * 70.0)), 16, 64);
+        nb.envPeaks = sampleCombined(leftInit.envPeaks, rightInit.envPeaks, 0.25f, 0.25f, t0, t1, buckets);
+        if (hasAnyMask) {
+            nb.sibilantMask = sampleCombined(leftInit.sibilantMask, rightInit.sibilantMask,
+                                             leftInit.isSibilant ? 1.0f : 0.0f,
+                                             rightInit.isSibilant ? 1.0f : 0.0f,
+                                             t0, t1, buckets);
+        }
+
+        nb.customCurve.clear();
+        if (absCustom.size() >= 2) {
+            for (const auto& nd : absCustom) {
+                if (nd.t >= t0 + 0.002f && nd.t <= t1 - 0.002f) {
+                    nb.customCurve.push_back({
+                        std::clamp((nd.t - t0) / sideSpan, 0.0f, 1.0f),
+                        std::clamp(nd.midi - nb.targetMidi, -6.0f, 6.0f)
+                    });
+                }
+            }
+            if (nb.customCurve.size() < 2) nb.customCurve.clear();
+        }
+        return nb;
+    };
+
+    outLeft = buildSide(true);
+    outRight = buildSide(false);
 }
 
 void OfflinePitchEngine::evaluateClipCorrectionAt(const std::vector<NoteBlob>& notes, int64_t samplePos, double sampleRate,
@@ -1556,11 +1785,11 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
     stitchConnectedNotes(blobs, sampleRate, true);
 
     // 9. Emit neutral unvoiced blank gap blobs (isGap = true, no pitch curve, no stripes)
-    //    for every uncovered clip region >= 30ms (leading, internal, trailing)
+    //    for every uncovered clip region >= 10ms (leading, internal, trailing) so NOTHING is cut off
     {
-        const int64_t minGapSamples = static_cast<int64_t>(std::max(1.0, sampleRate * 0.030));
+        const int64_t minGapSamples = static_cast<int64_t>(std::max(1.0, sampleRate * 0.010));
         const float fallbackMidi = hasRegister ? regMidi : 60.0f;
-        const float normDenom = std::max(maxRms * 0.48f, 0.0008f);
+        const float normDenom = std::max(maxRms * 0.45f, 0.0008f);
         std::vector<NoteBlob> gapBlobs;
         auto makeGapBlob = [&](int64_t gStart, int64_t gEnd, const NoteBlob* prevNote, const NoteBlob* nextNote) {
             const int64_t span = gEnd - gStart;
@@ -1587,7 +1816,7 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
             gb.contour.assign(2, 0.0f);
             const double spanSec = static_cast<double>(span) / sampleRate;
             const size_t buckets = std::clamp<size_t>(static_cast<size_t>(std::round(spanSec * 48.0)), 12, 64);
-            gb.envPeaks.resize(buckets, 0.14f);
+            gb.envPeaks.resize(buckets, 0.28f);
             const double step = static_cast<double>(span) / static_cast<double>(buckets);
             for (size_t b = 0; b < buckets; ++b) {
                 const int64_t b0 = std::max<int64_t>(0, gb.startSample + static_cast<int64_t>(b * step));
@@ -1598,7 +1827,8 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
                     const float av = std::abs(samples[s]);
                     if (av > pk) pk = av;
                 }
-                gb.envPeaks[b] = std::clamp(pk / normDenom, 0.11f, 0.46f);
+                // Readable capsule floor so completely silent & quiet regions remain clearly visible & editable
+                gb.envPeaks[b] = std::clamp(pk / normDenom, 0.26f, 0.54f);
             }
             gapBlobs.push_back(std::move(gb));
         };

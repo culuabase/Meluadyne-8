@@ -348,20 +348,20 @@ function evaluateBoundaryGlideSemitones(
   );
 
   // Incoming transition from previous adjacent note (default 0% = off).
-  // Kept strictly localized to the note boundary (14..89ms max) with a gentle non-linear curve
-  // so sustained bodies, scoops, and vibrato remain completely intact!
+  // Strictly localized to the boundary (8..54ms max, <= 20% of note, <= 22% pull)
+  // so sustained note bodies, scoops, and vibrato never get distorted!
   if (hasPrev && prevNote) {
     const smoothPct = clamp(note.transitionSmoothPct ?? 0, 0, 100);
     if (smoothPct > 0.5) {
-      const s = Math.pow(smoothPct / 100, 1.45);
-      const maxSpanFrac = hasNext ? 0.22 : 0.26;
-      const maxSpanSec = 0.014 + s * 0.075;
+      const s = Math.pow(smoothPct / 100, 1.65);
+      const maxSpanFrac = hasNext ? 0.16 : 0.20;
+      const maxSpanSec = 0.008 + s * 0.046;
       const span = Math.min(maxSpanFrac, maxSpanSec / noteDur);
       if (span > 0.002 && tNorm < span) {
         const u = tNorm / span;
         const cosEase = 0.5 * (1 + Math.cos(u * Math.PI));
-        const ease = cosEase * cosEase;
-        const weight = s * 0.36;
+        const ease = Math.pow(cosEase, 2.2);
+        const weight = s * 0.22;
         const targetEnd = note.targetMidi + (prevNote.targetMidi - note.targetMidi) * weight;
         const lo = Math.min(note.targetMidi, prevNote.targetMidi);
         const hi = Math.max(note.targetMidi, prevNote.targetMidi);
@@ -374,15 +374,15 @@ function evaluateBoundaryGlideSemitones(
   if (hasNext && nextNote) {
     const smoothPct = clamp(nextNote.transitionSmoothPct ?? 0, 0, 100);
     if (smoothPct > 0.5) {
-      const s = Math.pow(smoothPct / 100, 1.45);
-      const maxSpanFrac = hasPrev ? 0.22 : 0.26;
-      const maxSpanSec = 0.014 + s * 0.075;
+      const s = Math.pow(smoothPct / 100, 1.65);
+      const maxSpanFrac = hasPrev ? 0.16 : 0.20;
+      const maxSpanSec = 0.008 + s * 0.046;
       const span = Math.min(maxSpanFrac, maxSpanSec / noteDur);
       if (span > 0.002 && tNorm > 1 - span) {
         const u = (1 - tNorm) / span;
         const cosEase = 0.5 * (1 + Math.cos(u * Math.PI));
-        const ease = cosEase * cosEase;
-        const weight = s * 0.36;
+        const ease = Math.pow(cosEase, 2.2);
+        const weight = s * 0.22;
         const targetEnd = note.targetMidi + (nextNote.targetMidi - note.targetMidi) * weight;
         const lo = Math.min(note.targetMidi, nextNote.targetMidi);
         const hi = Math.max(note.targetMidi, nextNote.targetMidi);

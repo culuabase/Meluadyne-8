@@ -355,6 +355,35 @@ export function resliceAdjacentNotes(
     splitOrig = oldOrigSplit + u * (rightInit.origEnd - oldOrigSplit);
   }
 
+  // If either side is a neutral gap blob, slide ONLY the shared boundary cleanly without mixing
+  // the gap's dummy lane MIDI into the voiced/sibilant note's pitch or contour.
+  if (Boolean(leftInit.isGap) !== Boolean(rightInit.isGap)) {
+    const makeGapEdgePeaks = (n: PitchNote, targetDur: number): number[] => {
+      const buckets = Math.max(12, Math.min(64, Math.round(targetDur * 48)));
+      const src = n.waveformPeaks && n.waveformPeaks.length > 0 ? n.waveformPeaks : [0.28];
+      return Array.from({ length: buckets }, (_, i) => {
+        const u = buckets > 1 ? i / (buckets - 1) : 0;
+        const f = u * (src.length - 1);
+        const i0 = Math.floor(f);
+        const i1 = Math.min(src.length - 1, i0 + 1);
+        return src[i0] * (1 - (f - i0)) + src[i1] * (f - i0);
+      });
+    };
+    const nextLeft: PitchNote = {
+      ...leftInit,
+      end: splitTime,
+      origEnd: splitOrig,
+      waveformPeaks: makeGapEdgePeaks(leftInit, Math.max(0.01, splitTime - leftInit.start)),
+    };
+    const nextRight: PitchNote = {
+      ...rightInit,
+      start: splitTime,
+      origStart: splitOrig,
+      waveformPeaks: makeGapEdgePeaks(rightInit, Math.max(0.01, rightInit.end - splitTime)),
+    };
+    return [nextLeft, nextRight];
+  }
+
   const ratio = Math.max(0.001, Math.min(0.999, (splitTime - totalStart) / totalSpan));
   const durL = Math.max(0.005, leftInit.end - leftInit.start);
   const durR = Math.max(0.005, rightInit.end - rightInit.start);
@@ -1719,7 +1748,7 @@ export function analyzeMonoSamples(
   const fallbackMidi = hasRegister ? regMidi : 60;
   const makeGapBlob = (gStart: number, gEnd: number, prevNote: PitchNote | null, nextNote: PitchNote | null) => {
     const span = gEnd - gStart;
-    if (span < 0.03) return;
+    if (span < 0.01) return;
     let laneMidi = fallbackMidi;
     if (prevNote && nextNote) {
       laneMidi = 0.5 * (prevNote.origMidi + nextNote.origMidi);
@@ -1730,8 +1759,9 @@ export function analyzeMonoSamples(
     }
     const buckets = Math.max(12, Math.min(64, Math.round(span * 48)));
     const rawGapPeaks = buildWaveformPeaks(mono, sampleRate, gStart, gEnd, buckets);
-    const normDenom = Math.max(maxRms * 0.48, 0.0008);
-    const gapPeaks = rawGapPeaks.map((p) => Math.max(0.11, Math.min(0.46, p / normDenom)));
+    const normDenom = Math.max(maxRms * 0.45, 0.0008);
+    // Readable capsule floor so completely silent & quiet regions remain clearly visible & editable
+    const gapPeaks = rawGapPeaks.map((p) => Math.max(0.26, Math.min(0.54, p / normDenom)));
     gapBlobs.push({
       id: `gap_${gapIdx++}_${Math.round(gStart * 1000)}`,
       origStart: gStart,
@@ -1756,7 +1786,7 @@ export function analyzeMonoSamples(
     });
   };
 
-  if (duration >= 0.03) {
+  if (duration >= 0.01) {
     if (existingSorted.length === 0) {
       makeGapBlob(0, duration, null, null);
     } else {
@@ -1774,13 +1804,13 @@ export function analyzeMonoSamples(
         return null;
       };
 
-      if (existingSorted[0].start >= 0.03) {
+      if (existingSorted[0].start >= 0.01) {
         makeGapBlob(0, existingSorted[0].start, null, findNearestVoicedAfter(0));
       }
       let cursor = existingSorted[0].end;
       for (let i = 1; i < existingSorted.length; i++) {
         const cur = existingSorted[i];
-        if (cur.start - cursor >= 0.03) {
+        if (cur.start - cursor >= 0.01) {
           makeGapBlob(
             cursor,
             cur.start,
@@ -1790,7 +1820,7 @@ export function analyzeMonoSamples(
         }
         if (cur.end > cursor) cursor = cur.end;
       }
-      if (duration - cursor >= 0.03) {
+      if (duration - cursor >= 0.01) {
         makeGapBlob(cursor, duration, findNearestVoicedBefore(cursor), null);
       }
     }

@@ -140,7 +140,8 @@ function traceOrganicBlobPath(
   peaks: number[],
   gainScale: number,
   flatLeft: boolean,
-  flatRight: boolean
+  flatRight: boolean,
+  isGap = false
 ) {
   const sampleCount = Math.max(12, Math.min(56, Math.round(width / 4.5)));
   const topPts: Array<{ x: number; y: number }> = [];
@@ -150,7 +151,7 @@ function traceOrganicBlobPath(
   const env: number[] = new Array(sampleCount);
   for (let i = 0; i < sampleCount; i++) {
     const t = sampleCount > 1 ? i / (sampleCount - 1) : 0.5;
-    let raw = 0.55;
+    let raw = isGap ? 0.30 : 0.55;
     if (peaks && peaks.length > 0) {
       const fIdx = t * (peaks.length - 1);
       const i0 = Math.floor(fIdx);
@@ -165,9 +166,14 @@ function traceOrganicBlobPath(
     if (!flatRight && t > 0.92) edgeTaper = Math.sin((((1 - t) / 0.08) * Math.PI) / 2);
 
     // Subtle organic harmonic ripple
-    const organic = 0.88 + 0.12 * Math.sin(t * Math.PI * 6.5 + i * 0.45);
-    const amp = clamp(raw * gainScale * organic, 0.16, 1.08) * edgeTaper;
-    env[i] = Math.max(flatLeft && i === 0 ? maxHalfH * 0.55 : flatRight && i === sampleCount - 1 ? maxHalfH * 0.55 : 2.5, amp * maxHalfH);
+    const organic = isGap ? 1.0 : 0.88 + 0.12 * Math.sin(t * Math.PI * 6.5 + i * 0.45);
+    const minAmp = isGap ? 0.28 : 0.16;
+    const amp = clamp(raw * gainScale * organic, minAmp, 1.08) * edgeTaper;
+    const seamMin = isGap ? maxHalfH * 0.28 : maxHalfH * 0.55;
+    env[i] = Math.max(
+      flatLeft && i === 0 ? seamMin : flatRight && i === sampleCount - 1 ? seamMin : isGap ? 4.0 : 2.5,
+      amp * maxHalfH
+    );
   }
 
   // Light 3-tap smoothing pass
@@ -484,21 +490,21 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   const getTransitionArcGeometry = useCallback(
     (a: PitchNote, b: PitchNote) => {
       const smoothPct = clamp(b.transitionSmoothPct ?? 0, 0, 100);
-      const s = Math.pow(smoothPct / 100, 1.45);
+      const s = Math.pow(smoothPct / 100, 1.65);
       const aDur = Math.max(0.05, a.end - a.start);
       const bDur = Math.max(0.05, b.end - b.start);
       const aWidth = Math.max(12, aDur * pxPerSecond);
       const bWidth = Math.max(12, bDur * pxPerSecond);
-      const maxSpanSec = 0.014 + s * 0.075;
-      const pullA = Math.min(aWidth * 0.24, Math.max(3, Math.min(aWidth * 0.24, maxSpanSec * pxPerSecond)));
-      const pullB = Math.min(bWidth * 0.24, Math.max(3, Math.min(bWidth * 0.24, maxSpanSec * pxPerSecond)));
+      const maxSpanSec = 0.008 + s * 0.046;
+      const pullA = Math.min(aWidth * 0.18, Math.max(2.5, maxSpanSec * pxPerSecond));
+      const pullB = Math.min(bWidth * 0.18, Math.max(2.5, maxSpanSec * pxPerSecond));
       const ax = timeToScreenX(a.end) - pullA;
       const ay = midiToScreenY(a.targetMidi);
       const bx = timeToScreenX(b.start) + pullB;
       const by = midiToScreenY(b.targetMidi);
       const midX = (ax + bx) * 0.5;
       const midY = (ay + by) * 0.5;
-      const tension = 0.06 + s * 0.32;
+      const tension = 0.05 + s * 0.24;
       const c1x = ax + (bx - ax) * (0.5 - tension * 0.6);
       const c2x = bx - (bx - ax) * (0.5 - tension * 0.6);
       return { ax, ay, bx, by, midX, midY, c1x, c2x, pullA, pullB, smoothPct };
@@ -544,7 +550,6 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       for (let i = 0; i < sorted.length - 1; i++) {
         const a = sorted[i];
         const b = sorted[i + 1];
-        if (a.isGap || b.isGap) continue;
         if (b.start - a.end > 0.12) continue;
         const seamX = (timeToScreenX(a.end) + timeToScreenX(b.start)) * 0.5;
         const cyA = midiToScreenY(a.targetMidi);
@@ -972,11 +977,12 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         x,
         bw,
         cy,
-        note.isGap ? Math.max(6, maxHalfH * 0.72) : maxHalfH,
+        note.isGap ? Math.max(9, maxHalfH * 0.80) : maxHalfH,
         note.waveformPeaks,
         note.isGap ? Math.min(gainScale, 1.0) : gainScale,
         flatL,
-        flatR
+        flatR,
+        Boolean(note.isGap)
       );
 
       // Subtle Melodyne float shadow on classic light canvas
@@ -1000,15 +1006,15 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         grad.addColorStop(0.5, 'rgba(195, 200, 210, 0.36)');
         grad.addColorStop(1.0, 'rgba(138, 145, 158, 0.25)');
       } else if (note.isGap) {
-        // Blank/unvoiced clip gap blob: calm translucent neutral slate (no pitch curve, no purple stripes)
+        // Blank/unvoiced clip gap blob: clearly visible calm translucent slate capsule (no pitch curve, no purple stripes)
         if (isClassic) {
-          grad.addColorStop(0.0, isSelected ? 'rgba(116, 124, 140, 0.46)' : 'rgba(148, 156, 170, 0.34)');
-          grad.addColorStop(0.5, isSelected ? 'rgba(192, 198, 208, 0.56)' : 'rgba(218, 222, 230, 0.46)');
-          grad.addColorStop(1.0, isSelected ? 'rgba(116, 124, 140, 0.46)' : 'rgba(148, 156, 170, 0.34)');
+          grad.addColorStop(0.0, isSelected ? 'rgba(104, 114, 132, 0.56)' : 'rgba(138, 148, 166, 0.42)');
+          grad.addColorStop(0.5, isSelected ? 'rgba(186, 194, 206, 0.68)' : 'rgba(214, 220, 230, 0.54)');
+          grad.addColorStop(1.0, isSelected ? 'rgba(104, 114, 132, 0.56)' : 'rgba(138, 148, 166, 0.42)');
         } else {
-          grad.addColorStop(0.0, isSelected ? 'rgba(100, 110, 128, 0.44)' : 'rgba(86, 94, 110, 0.30)');
-          grad.addColorStop(0.5, isSelected ? 'rgba(150, 160, 178, 0.50)' : 'rgba(128, 136, 152, 0.38)');
-          grad.addColorStop(1.0, isSelected ? 'rgba(100, 110, 128, 0.44)' : 'rgba(86, 94, 110, 0.30)');
+          grad.addColorStop(0.0, isSelected ? 'rgba(98, 110, 132, 0.56)' : 'rgba(84, 96, 116, 0.42)');
+          grad.addColorStop(0.5, isSelected ? 'rgba(154, 166, 188, 0.64)' : 'rgba(132, 144, 166, 0.50)');
+          grad.addColorStop(1.0, isSelected ? 'rgba(98, 110, 132, 0.56)' : 'rgba(84, 96, 116, 0.42)');
         }
       } else if (note.isSibilant) {
         grad.addColorStop(0.0, 'rgba(128, 134, 148, 0.68)');
@@ -1160,11 +1166,11 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       ctx.strokeStyle = note.isGap
         ? isSelected
           ? isClassic
-            ? 'rgba(71, 85, 105, 0.78)'
-            : 'rgba(148, 163, 184, 0.72)'
+            ? 'rgba(51, 65, 85, 0.88)'
+            : 'rgba(186, 200, 218, 0.84)'
           : isClassic
-            ? 'rgba(100, 110, 128, 0.42)'
-            : 'rgba(148, 163, 184, 0.28)'
+            ? 'rgba(88, 98, 116, 0.58)'
+            : 'rgba(148, 163, 184, 0.48)'
         : isOutOfScale
           ? isSelected
             ? '#0f172a'
@@ -1176,7 +1182,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
             : isClassic
               ? 'rgba(110, 12, 58, 0.42)'
               : 'rgba(255, 190, 130, 0.38)';
-      ctx.lineWidth = note.isGap ? (isSelected ? 1.15 : 0.75) : isSelected ? 1.55 : isOutOfScale ? 1.15 : 0.85;
+      ctx.lineWidth = note.isGap ? (isSelected ? 1.25 : 0.9) : isSelected ? 1.55 : isOutOfScale ? 1.15 : 0.85;
       ctx.stroke();
 
       // Extra sharp vertical cut line on shared note boundaries
@@ -2897,12 +2903,12 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           if (Math.abs(dy) < 3 && !drag.hasMutated) return note;
           drag.hasMutated = true;
           const basePct = init.transitionSmoothPct ?? 0;
-          // Gentle precision vertical sensitivity (Alt = ultra-fine) so pitch curves are never accidentally ruined
-          const sens = fine ? 0.14 : 0.38;
+          // Ultra-gentle precision vertical sensitivity (Alt = fine) so pitch curves are never distorted
+          const sens = fine ? 0.10 : 0.28;
           const effDy = dy > 0 ? Math.max(0, dy - 3) : Math.min(0, dy + 3);
           const nextPct = clamp(Math.round(basePct + effDy * sens), 0, 100);
-          // Keep audio boundary crossfade crisp (6..38ms) instead of blurring up to 92ms
-          const mappedMs = Math.round(6 + (nextPct / 100) * 32);
+          // Keep audio boundary crossfade crisp (6..28ms)
+          const mappedMs = Math.round(6 + (nextPct / 100) * 22);
           return { ...note, transitionSmoothPct: nextPct, transitionMs: mappedMs };
         }
 
@@ -3168,7 +3174,11 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     if (tool === 'split') {
       const seamHit = findAdjacentSeamAt(x, y);
       if (seamHit) {
-        onMergeNotes(seamHit.leftId, seamHit.rightId);
+        const ln = notes.find((n) => n.id === seamHit.leftId);
+        const rn = notes.find((n) => n.id === seamHit.rightId);
+        if (ln && rn && Boolean(ln.isGap) === Boolean(rn.isGap)) {
+          onMergeNotes(seamHit.leftId, seamHit.rightId);
+        }
         return;
       }
       const splitHit = hitTestNote(x, y);

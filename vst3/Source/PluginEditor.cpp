@@ -1007,7 +1007,7 @@ void ToneBlobAudioProcessorEditor::openMenuPopup(int menuIndex) {
         m.addSeparator();
         m.addItem(35, "Keyboard Shortcuts...");
     } else {
-        m.addItem(40, "MeLuadyne v1.2.16 (ARA2 VST3)", false);
+        m.addItem(40, "MeLuadyne v1.2.17 (ARA2 VST3)", false);
         m.addSeparator();
         m.addItem(41, "Space (Solo OFF): Play/Stop with Cubase music", false);
         m.addItem(48, "Space (Solo ON): Solo vocal inside VST3", false);
@@ -1585,6 +1585,7 @@ int ToneBlobAudioProcessorEditor::findAdjacentSeamAt(juce::Point<float> pt,
 void ToneBlobAudioProcessorEditor::mergeAdjacentNotes(int leftIdx) {
     auto* src = getPrimaryARASource();
     if (!src || leftIdx < 0 || static_cast<size_t>(leftIdx + 1) >= src->detectedNotes.size()) return;
+    if (src->detectedNotes[static_cast<size_t>(leftIdx)].isGap != src->detectedNotes[static_cast<size_t>(leftIdx + 1)].isGap) return;
     pushUndo();
     auto& a = src->detectedNotes[static_cast<size_t>(leftIdx)];
     const auto b = src->detectedNotes[static_cast<size_t>(leftIdx + 1)];
@@ -3138,7 +3139,8 @@ void ToneBlobAudioProcessorEditor::drawOrganicBlobPath(juce::Path& path, float x
                                                        float cy, float maxHalfH,
                                                        const std::vector<float>& peaks,
                                                        float gainScale,
-                                                       bool flatLeft, bool flatRight) const {
+                                                       bool flatLeft, bool flatRight,
+                                                       bool isGap) const {
     path.clear();
     const float effMaxHalfH = (width < 18.0f) ? std::min(maxHalfH, std::max(10.0f, width * 0.68f)) : maxHalfH;
     const int sampleCount = std::clamp(static_cast<int>(std::round(width / 4.5f)), 12, 48);
@@ -3146,7 +3148,7 @@ void ToneBlobAudioProcessorEditor::drawOrganicBlobPath(juce::Path& path, float x
 
     for (int i = 0; i < sampleCount; ++i) {
         const float t = sampleCount > 1 ? static_cast<float>(i) / static_cast<float>(sampleCount - 1) : 0.5f;
-        float raw = 0.58f;
+        float raw = isGap ? 0.30f : 0.58f;
         if (!peaks.empty()) {
             const float fIdx = t * static_cast<float>(peaks.size() - 1);
             const size_t i0 = static_cast<size_t>(fIdx);
@@ -3158,9 +3160,11 @@ void ToneBlobAudioProcessorEditor::drawOrganicBlobPath(juce::Path& path, float x
         if (!flatLeft && t < 0.08f) edgeTaper = std::sin(((t / 0.08f) * kPi) * 0.5f);
         if (!flatRight && t > 0.92f) edgeTaper = std::sin((((1.0f - t) / 0.08f) * kPi) * 0.5f);
 
-        const float organic = 0.88f + 0.12f * std::sin(t * kPi * 6.0f + static_cast<float>(i) * 0.45f);
-        const float amp = std::clamp(raw * gainScale * organic, 0.18f, 1.06f) * edgeTaper;
-        const float minH = ((flatLeft && i == 0) || (flatRight && i == sampleCount - 1)) ? effMaxHalfH * 0.50f : 2.5f;
+        const float organic = isGap ? 1.0f : (0.88f + 0.12f * std::sin(t * kPi * 6.0f + static_cast<float>(i) * 0.45f));
+        const float minAmp = isGap ? 0.28f : 0.18f;
+        const float amp = std::clamp(raw * gainScale * organic, minAmp, 1.06f) * edgeTaper;
+        const float seamMin = isGap ? effMaxHalfH * 0.28f : effMaxHalfH * 0.50f;
+        const float minH = ((flatLeft && i == 0) || (flatRight && i == sampleCount - 1)) ? seamMin : (isGap ? 4.0f : 2.5f);
         env[static_cast<size_t>(i)] = std::max(minH, amp * effMaxHalfH);
     }
 
@@ -3212,22 +3216,24 @@ void ToneBlobAudioProcessorEditor::getTransitionArcGeometry(const toneblob::Note
                                                             float& ax, float& ay, float& bx, float& by,
                                                             float& c1x, float& c2x) const noexcept {
     const float smoothPct = std::clamp(b.transitionSmoothPct, 0.0f, 100.0f);
+    const float s = std::pow(smoothPct / 100.0f, 1.65f);
     const float ax1 = timeToScreenX(static_cast<double>(a.startSample) / sr, plot);
     const float ax2 = timeToScreenX(static_cast<double>(a.endSample) / sr, plot);
     const float bx1 = timeToScreenX(static_cast<double>(b.startSample) / sr, plot);
     const float bx2 = timeToScreenX(static_cast<double>(b.endSample) / sr, plot);
     const float aW = std::max(12.0f, ax2 - ax1);
     const float bW = std::max(12.0f, bx2 - bx1);
-    // Keep default (20%) short, calm and tight right near the note boundary
-    const float pullA = std::min(aW * 0.34f, 2.5f + (smoothPct / 100.0f) * std::max(18.0f, aW * 0.28f));
-    const float pullB = std::min(bW * 0.34f, 2.5f + (smoothPct / 100.0f) * std::max(18.0f, bW * 0.28f));
+    const float pxPerSecLocal = plot.getWidth() / static_cast<float>(std::max(0.25, viewSpanSec));
+    const float maxSpanSec = 0.008f + s * 0.046f;
+    const float pullA = std::min(aW * 0.18f, std::max(2.5f, maxSpanSec * pxPerSecLocal));
+    const float pullB = std::min(bW * 0.18f, std::max(2.5f, maxSpanSec * pxPerSecLocal));
     ax = ax2 - pullA;
     ay = midiToScreenY(a.targetMidi, plot);
     bx = bx1 + pullB;
     by = midiToScreenY(b.targetMidi, plot);
-    const float tension = 0.04f + (smoothPct / 100.0f) * 0.38f;
-    c1x = ax + (bx - ax) * (0.5f - tension * 0.65f);
-    c2x = bx - (bx - ax) * (0.5f - tension * 0.65f);
+    const float tension = 0.05f + s * 0.24f;
+    c1x = ax + (bx - ax) * (0.5f - tension * 0.6f);
+    c2x = bx - (bx - ax) * (0.5f - tension * 0.6f);
 }
 
 int ToneBlobAudioProcessorEditor::hitTestTransitionArc(juce::Point<float> pt,
@@ -3235,18 +3241,18 @@ int ToneBlobAudioProcessorEditor::hitTestTransitionArc(juce::Point<float> pt,
                                                        const juce::Rectangle<float>& plot, double sr) const noexcept {
     if (notes.size() < 2 || !plot.contains(pt)) return -1;
     int bestIdx = -1;
-    float bestDistSq = 10.0f * 10.0f;
+    float bestDistSq = 11.0f * 11.0f;
     for (size_t i = 0; i + 1 < notes.size(); ++i) {
         const auto& a = notes[i];
         const auto& b = notes[i + 1];
+        if (a.isGap || b.isGap || a.isSibilant || b.isSibilant) continue;
         if (static_cast<double>(b.startSample - a.endSample) / sr > 0.28) continue;
         float ax, ay, bx, by, c1x, c2x;
         getTransitionArcGeometry(a, b, sr, plot, ax, ay, bx, by, c1x, c2x);
-        if (pt.x < std::min(ax, bx) - 10.0f || pt.x > std::max(ax, bx) + 10.0f) continue;
-        for (int s = 0; s <= 18; ++s) {
-            const float t = static_cast<float>(s) / 18.0f;
-            // Only activate transition tool in the MIDDLE section between the 2 notes
-            if (t < 0.30f || t > 0.70f) continue;
+        if (pt.x < std::min(ax, bx) - 12.0f || pt.x > std::max(ax, bx) + 12.0f) continue;
+        for (int s = 0; s <= 20; ++s) {
+            const float t = static_cast<float>(s) / 20.0f;
+            if (t < 0.22f || t > 0.78f) continue;
             const float u = 1.0f - t;
             const float px = u*u*u*ax + 3.0f*u*u*t*c1x + 3.0f*u*t*t*c2x + t*t*t*bx;
             const float py = u*u*u*ay + 3.0f*u*u*t*ay  + 3.0f*u*t*t*by  + t*t*t*by;
@@ -3649,7 +3655,7 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
         g.drawText("studio", rx - 83, 0, 37, my, juce::Justification::centredLeft);
         g.setColour(isClassic ? juce::Colour(0xff727885) : juce::Colour(0xff6b7280));
         g.setFont(juce::Font(9.5f, juce::Font::plain));
-        g.drawText("v1.2.16", rx - 46, 0, 38, my, juce::Justification::centredRight);
+        g.drawText("v1.2.17", rx - 46, 0, 38, my, juce::Justification::centredRight);
     }
 
     // 2. Main Toolbar (42px)
@@ -4238,6 +4244,7 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
             const float cutExt = std::max(9.0f, laneH * 0.52f);
             for (size_t i = 0; i < notes.size(); ++i) {
                 const auto& b = notes[i];
+                if (b.isGap) continue;
                 const float x1 = timeToScreenX(static_cast<double>(b.startSample) / sr, plot);
                 const float x2 = timeToScreenX(static_cast<double>(b.endSample) / sr, plot);
                 const float bw = std::max(10.0f, x2 - x1);
@@ -4315,10 +4322,10 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
                 g.strokePath(ghostBlob, juce::PathStrokeType(1.15f));
             }
 
-            const float blobHalfH = b.isGap ? std::max(6.0f, maxHalfH * 0.72f) : maxHalfH;
+            const float blobHalfH = b.isGap ? std::max(9.0f, maxHalfH * 0.80f) : maxHalfH;
             const float blobGainScale = b.isGap ? std::min(gainScale, 1.0f) : gainScale;
             juce::Path blob;
-            drawOrganicBlobPath(blob, x1, bw, cy, blobHalfH, b.envPeaks, blobGainScale, flatL[i], flatR[i]);
+            drawOrganicBlobPath(blob, x1, bw, cy, blobHalfH, b.envPeaks, blobGainScale, flatL[i], flatR[i], b.isGap);
 
             // Subtle Melodyne drop shadow on classic light canvas
             if (isClassic) {
@@ -4338,13 +4345,13 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
                 edgeCol = juce::Colour(0x458a919e);
                 c50 = juce::Colour(0x66c3c8d2);
             } else if (b.isGap) {
-                // Calm translucent neutral slate for blank/unvoiced clip gaps
+                // Clearly visible calm translucent slate capsule for blank/unvoiced/silent clip regions
                 if (isClassic) {
-                    edgeCol = isSel ? juce::Colour(0x75747c8c) : juce::Colour(0x57949caa);
-                    c50 = isSel ? juce::Colour(0x8fc0c6d0) : juce::Colour(0x75dadee6);
+                    edgeCol = isSel ? juce::Colour(0x8f687284) : juce::Colour(0x6b8a94a6);
+                    c50 = isSel ? juce::Colour(0xadbbc2ce) : juce::Colour(0x8ad6dce6);
                 } else {
-                    edgeCol = isSel ? juce::Colour(0x70646e80) : juce::Colour(0x4d565e6e);
-                    c50 = isSel ? juce::Colour(0x8096a0b2) : juce::Colour(0x61808898);
+                    edgeCol = isSel ? juce::Colour(0x8f626e84) : juce::Colour(0x6b546074);
+                    c50 = isSel ? juce::Colour(0xa39aa6bc) : juce::Colour(0x808490a6);
                 }
             } else if (b.isSibilant) {
                 edgeCol = juce::Colour(0xb0808694);
@@ -4466,15 +4473,15 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
             juce::Colour outlineCol;
             if (b.isGap) {
                 outlineCol = isSel
-                    ? (isClassic ? juce::Colour(0xc7475569) : juce::Colour(0xb894a3b8))
-                    : (isClassic ? juce::Colour(0x6b646e80) : juce::Colour(0x4794a3b8));
+                    ? (isClassic ? juce::Colour(0xe0334155) : juce::Colour(0xd6bac8da))
+                    : (isClassic ? juce::Colour(0x94586274) : juce::Colour(0x7a94a3b8));
             } else if (isOut) {
                 outlineCol = isSel ? juce::Colour(0xff0f172a) : (isClassic ? juce::Colour(0xb81e3a8a) : juce::Colour(0xad7dd3fc));
             } else {
                 outlineCol = isSel ? juce::Colour(0xff3b0711) : (isClassic ? juce::Colour(0x6b6e0c3a) : juce::Colour(0x61ffbe82));
             }
             g.setColour(outlineCol);
-            g.strokePath(blob, juce::PathStrokeType(b.isGap ? (isSel ? 1.15f : 0.75f) : (isSel ? 1.55f : isOut ? 1.15f : 0.85f)));
+            g.strokePath(blob, juce::PathStrokeType(b.isGap ? (isSel ? 1.25f : 0.9f) : (isSel ? 1.55f : isOut ? 1.15f : 0.85f)));
 
             if (flatL[i] && !b.isGap) {
                 g.setColour(isOut ? juce::Colour(0xff1e3a8a) : (isSel ? juce::Colour(0xff2e050c) : juce::Colour(0xa6780e34)));
@@ -4484,6 +4491,7 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
 
         // 6B. Sleek Glowing Golden Transition Arcs (Pitch tool ONLY!)
         if (activeTool == ToolMode::Pitch) {
+            const int activeTransIdx = (dragKind == DragKind::Transition) ? dragNoteIndex : -1;
             for (size_t i = 0; i + 1 < notes.size(); ++i) {
                 const auto& a = notes[i];
                 const auto& b = notes[i + 1];
@@ -4493,27 +4501,60 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
                 getTransitionArcGeometry(a, b, sr, plot, ax, ay, bx, by, c1x, c2x);
                 if (std::max(ax, bx) < plot.getX() - 12.0f || std::min(ax, bx) > plot.getRight() + 12.0f) continue;
 
-                const bool isTransHov = (hoveredTransitionIndex == static_cast<int>(i + 1));
+                const bool isTransAct = (activeTransIdx == static_cast<int>(i + 1));
+                const bool isTransHov = (hoveredTransitionIndex == static_cast<int>(i + 1)) || isTransAct;
+                const float smoothPct = std::clamp(b.transitionSmoothPct, 0.0f, 100.0f);
+
+                if (isTransHov) {
+                    const float seamX = 0.5f * (timeToScreenX(static_cast<double>(a.endSample) / sr, plot)
+                                              + timeToScreenX(static_cast<double>(b.startSample) / sr, plot));
+                    const float zoneTop = std::min(ay, by) - std::max(12.0f, laneH * 0.72f);
+                    const float zoneBot = std::max(ay, by) + std::max(12.0f, laneH * 0.72f);
+                    g.setColour(isTransAct ? juce::Colour(0x24ffc83c) : juce::Colour(0x14ffc83c));
+                    g.fillRect(ax, zoneTop, std::max(2.0f, bx - ax), zoneBot - zoneTop);
+                    const float dash[2] = { 2.0f, 2.0f };
+                    g.setColour(juce::Colour(0x59ffc83c));
+                    g.drawDashedLine(juce::Line<float>(seamX, zoneTop, seamX, zoneBot), dash, 2, 1.0f);
+                }
+
                 juce::Path arc;
                 arc.startNewSubPath(ax, ay);
                 arc.cubicTo(c1x, ay, c2x, by, bx, by);
 
                 g.setColour(isBypassed ? juce::Colour(0x5578a5dc)
-                                       : isTransHov ? juce::Colour(0xebffc832) : juce::Colour(0x52ffb030));
-                g.strokePath(arc, juce::PathStrokeType(isTransHov ? 5.8f : 2.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+                                       : isTransHov ? juce::Colour(0xd9ffc832)
+                                                    : smoothPct > 0.5f ? juce::Colour(0x84ffaf2a) : juce::Colour(0x52ffa524));
+                g.strokePath(arc, juce::PathStrokeType(isTransHov ? 6.5f : smoothPct > 0.5f ? 4.4f : 3.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
                 g.setColour(isBypassed ? juce::Colour(0xff8ec0f0)
-                                       : isTransHov ? juce::Colour(0xfffff9c4) : juce::Colour(0xdcffdf55));
-                g.strokePath(arc, juce::PathStrokeType(isTransHov ? 2.1f : 1.15f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+                                       : isTransHov ? juce::Colour(0xfffff9c4)
+                                                    : smoothPct > 0.5f ? juce::Colour(0xffffea5e) : juce::Colour(0xb8ffe669));
+                g.strokePath(arc, juce::PathStrokeType(isTransHov ? 2.2f : smoothPct > 0.5f ? 1.8f : 1.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
-                const float dr = isTransHov ? 4.0f : 2.2f;
+                const float dr = isTransHov ? 4.2f : 2.6f;
                 g.setColour(isBypassed ? juce::Colour(0x8c8ec0f0)
-                                       : isTransHov ? juce::Colour(0xfffff3a1) : juce::Colour(0x6effd24b));
+                                       : isTransHov ? juce::Colour(0xfffff3a1)
+                                                    : smoothPct > 0.5f ? juce::Colour(0xbfffda5c) : juce::Colour(0x61ffd24b));
                 g.fillEllipse(ax - dr, ay - dr, dr * 2.0f, dr * 2.0f);
                 g.fillEllipse(bx - dr, by - dr, dr * 2.0f, dr * 2.0f);
                 if (isTransHov) {
                     g.setColour(juce::Colour(0xff6b3a00));
                     g.drawEllipse(ax - dr, ay - dr, dr * 2.0f, dr * 2.0f, 1.0f);
                     g.drawEllipse(bx - dr, by - dr, dr * 2.0f, dr * 2.0f, 1.0f);
+                    if (!isTransAct) {
+                        const juce::String lbl = juce::String(static_cast<int>(std::round(smoothPct))) + "%";
+                        g.setFont(juce::Font(9.5f, juce::Font::bold));
+                        const float lw = g.getCurrentFont().getStringWidthFloat(lbl) + 10.0f;
+                        const float lh = 15.0f;
+                        const float midX = 0.5f * (ax + bx);
+                        const float midY = 0.5f * (ay + by);
+                        const juce::Rectangle<float> lr(midX - lw * 0.5f, std::max(plot.getY() + 3.0f, midY - lh - 8.0f), lw, lh);
+                        g.setColour(juce::Colour(0xdc17191f));
+                        g.fillRect(lr);
+                        g.setColour(juce::Colour(0xccffc83c));
+                        g.drawRect(lr, 1.0f);
+                        g.setColour(juce::Colour(0xfffff3b0));
+                        g.drawText(lbl, lr.toNearestInt(), juce::Justification::centred);
+                    }
                 }
             }
         }
@@ -4718,20 +4759,44 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
             g.strokePath(chk, juce::PathStrokeType(2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         }
 
-        // Split (Cut) tool crisp vertical cut guide line OR Merge ("Gộp") highlight on existing adjacent seam
-        if (activeTool == ToolMode::Split && hoverMergeLeftIdx >= 0) {
-            const float bandTop = std::max(plot.getY() + 4.0f, hoverMergeYMid - std::max(24.0f, laneH * 1.35f));
-            const float bandBot = std::min(plot.getBottom() - 4.0f, hoverMergeYMid + std::max(24.0f, laneH * 1.35f));
-            g.setColour(juce::Colour(0x3810b981));
-            g.fillRect(hoverMergeX - 9.0f, bandTop, 18.0f, bandBot - bandTop);
-            g.setColour(juce::Colour(0xff10b981));
-            g.drawLine(hoverMergeX, bandTop, hoverMergeX, bandBot, 2.0f);
-            const juce::Rectangle<float> badge(hoverMergeX - 18.0f, std::max(plot.getY() + 4.0f, bandTop - 20.0f), 36.0f, 18.0f);
-            g.setColour(juce::Colour(0xff059669));
-            g.fillRoundedRectangle(badge, 3.0f);
-            g.setColour(juce::Colours::white);
-            g.setFont(juce::Font(10.0f, juce::Font::bold));
-            g.drawText(juce::String::fromUTF8("G\u1ed9p"), badge.toNearestInt(), juce::Justification::centred);
+        // Split (Cut) tool: Melodyne-style draggable separation boundary OR crisp vertical cut guide line
+        const bool isSplitDragging = (dragKind == DragKind::MoveSplit);
+        if (activeTool == ToolMode::Split && (hoverMergeLeftIdx >= 0 || isSplitDragging)) {
+            float sx = hoverMergeX;
+            float yMid = hoverMergeYMid;
+            if (isSplitDragging && splitDragLeftIdx >= 0 && splitDragRightIdx >= 0
+                && static_cast<size_t>(splitDragRightIdx) < notes.size()) {
+                const auto& ln = notes[static_cast<size_t>(splitDragLeftIdx)];
+                const auto& rn = notes[static_cast<size_t>(splitDragRightIdx)];
+                sx = 0.5f * (timeToScreenX(static_cast<double>(ln.endSample) / sr, plot)
+                           + timeToScreenX(static_cast<double>(rn.startSample) / sr, plot));
+                yMid = 0.5f * (midiToScreenY(ln.targetMidi, plot) + midiToScreenY(rn.targetMidi, plot));
+            }
+            const float bandTop = std::max(plot.getY() + 4.0f, yMid - std::max(24.0f, laneH * 1.35f));
+            const float bandBot = std::min(plot.getBottom() - 4.0f, yMid + std::max(24.0f, laneH * 1.35f));
+            g.setColour(isSplitDragging ? juce::Colour(0x47e67e32) : juce::Colour(0x2ee67e32));
+            g.fillRect(sx - 8.0f, bandTop, 16.0f, bandBot - bandTop);
+            g.setColour(juce::Colour(0xffe67e32));
+            g.drawLine(sx, bandTop, sx, bandBot, isSplitDragging ? 2.2f : 1.8f);
+
+            juce::Path chevL, chevR;
+            chevL.addTriangle(sx - 3.5f, yMid - 4.0f, sx - 8.5f, yMid, sx - 3.5f, yMid + 4.0f);
+            chevR.addTriangle(sx + 3.5f, yMid - 4.0f, sx + 8.5f, yMid, sx + 3.5f, yMid + 4.0f);
+            g.fillPath(chevL);
+            g.fillPath(chevR);
+
+            if (!isSplitDragging) {
+                const juce::String tip = juce::String::fromUTF8("Dời · Đúp: Gộp");
+                g.setFont(juce::Font(9.5f, juce::Font::bold));
+                const float bw = g.getCurrentFont().getStringWidthFloat(tip) + 12.0f;
+                const juce::Rectangle<float> badge(sx - bw * 0.5f, std::max(plot.getY() + 4.0f, bandTop - 20.0f), bw, 17.0f);
+                g.setColour(juce::Colour(0xe017191f));
+                g.fillRect(badge);
+                g.setColour(juce::Colour(0xd9e67e32));
+                g.drawRect(badge, 1.0f);
+                g.setColour(juce::Colour(0xfff8fafc));
+                g.drawText(tip, badge.toNearestInt(), juce::Justification::centred);
+            }
         } else if (activeTool == ToolMode::Split && hoverSplitNote >= 0 && static_cast<size_t>(hoverSplitNote) < notes.size()) {
             const float rowCenter = midiToScreenY(std::round(notes[static_cast<size_t>(hoverSplitNote)].targetMidi), plot);
             const float cutExt = std::max(11.0f, laneH * 0.62f);
@@ -5256,7 +5321,7 @@ void ToneBlobAudioProcessorEditor::mouseMove(const juce::MouseEvent& e) {
 
     // Cursor priority: Merge seam > Vovious handle > Golden Transition arc > Edge trim > Active tool icon!
     if (activeTool == ToolMode::Split && hoverMergeLeftIdx >= 0) {
-        setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        setMouseCursor(juce::MouseCursor::LeftRightResizeCursor);
     } else if (hoveredVoviousHandle == VoviousHandle::BtnAudition || hoveredVoviousHandle == VoviousHandle::BtnReset) {
         setMouseCursor(juce::MouseCursor::PointingHandCursor);
     } else if (hoveredVoviousHandle == VoviousHandle::TrimL || hoveredVoviousHandle == VoviousHandle::TrimR) {
@@ -5875,15 +5940,37 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
     if (activeTool == ToolMode::Pitch) {
         const int tIdx = hitTestTransitionArc(e.position, src->detectedNotes, plot, sr);
         if (tIdx >= 0) {
-            pushUndo();
             dragKind = DragKind::Transition;
             dragNoteIndex = tIdx;
             dragInitVal = src->detectedNotes[static_cast<size_t>(tIdx)].transitionSmoothPct;
+            transitionDidMutate = false;
             return;
         }
     }
 
-    // Split tool requires double-click to cut or merge (single click only selects).
+    // Melodyne Note Separation tool: grab & drag an existing boundary horizontally (zero audio change!),
+    // double-click a boundary to merge, or double-click a note body to split.
+    if (activeTool == ToolMode::Split) {
+        float smX = -1.0f, smY = 0.0f;
+        const int seamLeft = findAdjacentSeamAt(e.position, src->detectedNotes, plot, sr, smX, smY);
+        if (seamLeft >= 0 && static_cast<size_t>(seamLeft + 1) < src->detectedNotes.size()) {
+            selectedNoteIndices.clear();
+            selectedNoteIndices.insert(seamLeft);
+            selectedNoteIndices.insert(seamLeft + 1);
+            primarySelectedIndex = seamLeft;
+            dragInitNotes = src->detectedNotes;
+            dragKind = DragKind::MoveSplit;
+            dragNoteIndex = seamLeft;
+            splitDragLeftIdx = seamLeft;
+            splitDragRightIdx = seamLeft + 1;
+            splitDragMutated = false;
+            holdAuditionPending = false;
+            holdAuditionPlaying = false;
+            setMouseCursor(juce::MouseCursor::LeftRightResizeCursor);
+            repaint();
+            return;
+        }
+    }
 
     int edge = 0;
     const int hitIdx = hitTestNoteAt(e.position, src->detectedNotes, plot, sr, edge);
@@ -6379,9 +6466,46 @@ void ToneBlobAudioProcessorEditor::mouseDrag(const juce::MouseEvent& e) {
         }
         b.endSample = newEnd;
         dragTooltipText = "End";
+    } else if (dragKind == DragKind::MoveSplit) {
+        if (std::abs(dx) < 2.0f && !splitDragMutated) return;
+        if (splitDragLeftIdx >= 0 && splitDragRightIdx >= 0
+            && static_cast<size_t>(splitDragRightIdx) < dragInitNotes.size()
+            && static_cast<size_t>(splitDragRightIdx) < src->detectedNotes.size()) {
+            if (!splitDragMutated) {
+                pushUndo();
+                splitDragMutated = true;
+            }
+            const double targetSec = screenXToTime(e.position.x, plot);
+            const int64_t targetSample = static_cast<int64_t>(std::llround(targetSec * sr));
+            toneblob::NoteBlob nextL, nextR;
+            toneblob::OfflinePitchEngine::resliceAdjacentNotes(
+                dragInitNotes[static_cast<size_t>(splitDragLeftIdx)],
+                dragInitNotes[static_cast<size_t>(splitDragRightIdx)],
+                targetSample, sr, nextL, nextR);
+            src->detectedNotes[static_cast<size_t>(splitDragLeftIdx)] = nextL;
+            src->detectedNotes[static_cast<size_t>(splitDragRightIdx)] = nextR;
+            const double seamSec = static_cast<double>(nextL.endSample) / sr;
+            dragTooltipText = juce::String::fromUTF8("Chỗ cắt: ") + juce::String(seamSec, 2) + "s · "
+                + formatMidiLabel(nextL.targetMidi) + juce::String::fromUTF8(" → ") + formatMidiLabel(nextR.targetMidi);
+            showDragTooltip = true;
+        }
     } else if (dragKind == DragKind::Transition) {
-        b.transitionSmoothPct = std::clamp(dragInitVal + dy * 0.8f, 0.0f, 100.0f);
-        dragTooltipText = "Smooth " + juce::String(static_cast<int>(std::round(b.transitionSmoothPct))) + "%";
+        if (std::abs(dy) < 3.0f && !transitionDidMutate) return;
+        if (!transitionDidMutate) {
+            pushUndo();
+            transitionDidMutate = true;
+        }
+        const float sens = e.mods.isAltDown() ? 0.10f : 0.28f;
+        const float effDy = (dy > 0.0f) ? std::max(0.0f, dy - 3.0f) : std::min(0.0f, dy + 3.0f);
+        b.transitionSmoothPct = std::clamp(dragInitVal + effDy * sens, 0.0f, 100.0f);
+        b.transitionMs = 6.0f + (b.transitionSmoothPct / 100.0f) * 22.0f;
+        const int pctInt = static_cast<int>(std::round(b.transitionSmoothPct));
+        const int msInt = static_cast<int>(std::round(b.transitionMs));
+        const char* desc = pctInt == 0 ? "Tắt" : pctInt <= 30 ? "Nhẹ" : pctInt <= 70 ? "Tự nhiên" : "Mềm mượt";
+        dragTooltipText = juce::String::fromUTF8("Chuyển nốt: ") + juce::String(pctInt) + "% ("
+            + juce::String::fromUTF8(desc) + " · " + juce::String(msInt) + "ms)"
+            + (e.mods.isAltDown() ? " [Fine]" : "");
+        showDragTooltip = true;
     }
 
     syncNotesToAudio();
@@ -6600,6 +6724,10 @@ void ToneBlobAudioProcessorEditor::mouseUp(const juce::MouseEvent& e) {
 
     dragKind = DragKind::None;
     dragNoteIndex = -1;
+    splitDragLeftIdx = -1;
+    splitDragRightIdx = -1;
+    splitDragMutated = false;
+    transitionDidMutate = false;
     activeVoviousHandle = VoviousHandle::None;
     dragInitNotes.clear();
     zoomDidDrag = false;
@@ -6818,6 +6946,19 @@ void ToneBlobAudioProcessorEditor::mouseDoubleClick(const juce::MouseEvent& e) {
     }
 
     // (Split tool cut & merge are both handled above via mergeAdjacentNotes / sliceCurveHalf.)
+
+    // Double-click golden transition arc in Pitch mode to reset transition smoothness to 0%
+    if (activeTool == ToolMode::Pitch && plot.contains(e.position)) {
+        const int tIdx = hitTestTransitionArc(e.position, src->detectedNotes, plot, sr);
+        if (tIdx >= 0 && static_cast<size_t>(tIdx) < src->detectedNotes.size()) {
+            pushUndo();
+            src->detectedNotes[static_cast<size_t>(tIdx)].transitionSmoothPct = 0.0f;
+            src->detectedNotes[static_cast<size_t>(tIdx)].transitionMs = 18.0f;
+            syncNotesToAudio();
+            repaint();
+            return;
+        }
+    }
 
     int edge = 0;
     const int hitIdx = hitTestNoteAt(e.position, src->detectedNotes, plot, sr, edge);

@@ -1,8 +1,8 @@
 # MeLửa-dyne studio — AI Handoff Guide
 
-> **Current Version**: `v1.2.15`  
-> **Plugin Code**: `ML36`  
-> **Bundle Slug**: `v1215`  
+> **Current Version**: `v1.2.17`  
+> **Plugin Code**: `ML38`  
+> **Bundle Slug**: `v1217`  
 > **Repository**: `https://github.com/culuabase/Meluadyne-7`
 
 Use this file to resume work seamlessly with **any** AI assistant. Read this before editing code.
@@ -43,16 +43,16 @@ Use this file to resume work seamlessly with **any** AI assistant. Read this bef
 | Path | Responsibility |
 | --- | --- |
 | `src/types/pitch.ts` | Core types: `PitchNote` (incl. `isSibilant` and `isGap`), `AnalysisOptions` (`separationSensitivity`), `PitchContourPoint`, `VibratoParams`, `CustomCurveNode` |
-| `src/audio/pitchDetector.ts` | YIN + Viterbi pitch tracking, `separationSensitivity`-scaled segmentation & 14-pass coalescing, Gaussian contour smoothing, sibilant wings, blank gap blobs (`isGap: true`), `recomputeNoteSlice`, Melodyne-style `resliceAdjacentNotes` (`±18 st` contour clamp, amplitude-weighted center) |
+| `src/audio/pitchDetector.ts` | YIN + Viterbi pitch tracking, `separationSensitivity`-scaled segmentation & 14-pass coalescing, Gaussian contour smoothing, sibilant wings, blank gap blobs (`isGap: true`, `>= 10ms`, `0.26..0.54` capsule floor), `recomputeNoteSlice`, Melodyne-style `resliceAdjacentNotes` (`±18 st` contour clamp, amplitude-weighted center, mixed-gap boundary guard) |
 | `src/audio/pitchWorker.ts` | Web Worker wrapper around `analyzeMonoSamples` (forwards `AnalysisOptions`) |
-| `src/audio/renderer.ts` | Offline bidirectional-anchor TD-PSOLA + fine phase-aligned WSOLA synthesis, bit-exact bypass & symmetric overlapping split-seam crossfade, DC blocker, `evaluateVibratoState` (integrated phase locked between pitch & diaphragm swell), localized gentle `evaluateBoundaryGlideSemitones` (`14..89ms`, `pow(pct, 1.45)`, `weight <= 0.36`, `cos²` ease), `evaluateDisplayedMidi`, `evaluateNotePitchOffset`, `sampleSibilantMask` |
-| `src/components/PitchCanvas.tsx` | High-DPI HTML5 Canvas piano-roll, organic thermal blobs, blue out-of-scale blobs, gray sibilant blobs with purple zebra stripes, translucent neutral blank gap blobs (`isGap` + hover tooltip `"Khoảng trống (không cao độ)"`), unclipped rust-crimson pitch curve, Vovious freehand curve editor, Melodyne-style draggable split seams (`move-split`, `col-resize`, live pitch-curve jump with zero audio change, double-click merge), sleek golden transition arcs (localized zone tint, `%` hover badge, gentle `0.38`/`0.14` drag sensitivity, `3px` deadzone) |
+| `src/audio/renderer.ts` | Offline bidirectional-anchor TD-PSOLA + fine phase-aligned WSOLA synthesis, bit-exact bypass & symmetric overlapping split-seam crossfade, DC blocker, `evaluateVibratoState` (integrated phase locked between pitch & diaphragm swell), ultra-gentle localized `evaluateBoundaryGlideSemitones` (`8..54ms`, `pow(pct, 1.65)`, `weight <= 0.22`, `cos^2.2` ease), `evaluateDisplayedMidi`, `evaluateNotePitchOffset`, `sampleSibilantMask` |
+| `src/components/PitchCanvas.tsx` | High-DPI HTML5 Canvas piano-roll, organic thermal blobs, blue out-of-scale blobs, gray sibilant blobs with purple zebra stripes, clearly visible neutral slate gap capsules (`isGap`, rounded thickness, hover tooltip `"Khoảng trống (không cao độ)"`), unclipped rust-crimson pitch curve, Vovious freehand curve editor, Melodyne-style draggable split seams across voiced/sibilant/gap boundaries (`move-split`, `col-resize`, double-click merge same-type), sleek golden transition arcs (localized zone tint, `%` hover badge, ultra-gentle `0.28`/`0.10` drag sensitivity, `3px` deadzone) |
 | `src/components/TopBar.tsx` | Main toolbar & macros incl. upgraded **Vibrato** popover (`Rung gốc %`, `Phẳng` preset, live original+vibrato SVG preview scaled to selected note duration, instant **`Nghe thử`** audition) |
 | `src/App.tsx` | Main state, `separationSensitivity` persistence & re-analysis, undo/redo history, macros (Pitch, Time, Leveling, Vibrato w/ `origModPct` + instant preview), split/merge, audio import/record/demo/WAV export, VST3 export modal |
 | `src/utils/musicTheory.ts` | Scale definitions, snapping, Krumhansl-Schmuckler `detectKeyAndScale` |
 | `src/utils/vstExporter.ts` | In-browser JSZip exporter bundling `vst3/` C++ source + GitHub Actions workflow |
 | `src/components/MelodyneMenuBar.tsx` | Top menu bar with `MeLửa-dyne studio` logo, version badge, and **Algorithm → Giữ rung / Tách nốt** sensitivity slider |
-| `Source/` & `vst3/Source/` | C++ JUCE ARA2 offline pitch engine & editor (`PitchEngine.h/.cpp`, `AraDocument.cpp` stream v3, `PluginEditor.cpp`). **Both folders must stay byte-identical.** |
+| `Source/` & `vst3/Source/` | C++ JUCE ARA2 offline pitch engine & editor (`PitchEngine.h/.cpp` incl. `resliceAdjacentNotes` & `8..54ms` gentle glide, `AraDocument.cpp` stream v3, `PluginEditor.h/.cpp` incl. draggable `MoveSplit` handle, readable `isGap` capsules, and `0.28`/`0.10` golden transition arcs). **Both folders must stay byte-identical.** |
 | `scripts/bump-version.mjs` | Automated semver + `PLUGIN_CODE` + `BUNDLE_ID` updater across Web, VST3, SW, CI, and this handoff file |
 
 ---
@@ -67,6 +67,18 @@ Every `PitchNote` falls into one of three categories:
 ---
 
 ## 4. Changelog (Recent Sessions)
+
+### v1.2.17 (2026-12-23)
+- **Further softened & synced golden transition arc across Web & Cubase VST3** (`src/audio/renderer.ts`, `src/components/PitchCanvas.tsx`, `Source/PitchEngine.cpp`, `Source/PluginEditor.cpp`, mirrored to `vst3/Source/`):
+  - Reduced transition glide even further to strictly localized boundary edges (`8..54ms`, capped at `16%..20%` of note duration, `pow(pct, 1.65)` curve, `weight <= 0.22`, `pow(cosEase, 2.2)`) so pitch curves never distort or flatten.
+  - Lowered drag sensitivity to `0.28%/px` (`Alt` fine `0.10%/px`, `3px` deadzone), tightened `transitionMs` to `6..28ms`, synced C++ hover zone tint + `%` badge + double-click reset to `0%`, and switched `Transition` drag undo to lazy `pushUndo()`.
+- **Implemented Melodyne-style draggable Note Separation boundary in Cubase VST3** (`Source/PitchEngine.h`, `Source/PitchEngine.cpp`, `Source/PluginEditor.h`, `Source/PluginEditor.cpp`, mirrored to `vst3/Source/`):
+  - Added `OfflinePitchEngine::resliceAdjacentNotes` (immutable snapshot reslice, amplitude-weighted pitch centering, `±18 st` contour clamp, mixed-gap boundary guard so dragging a gap↔note boundary never corrupts pitch).
+  - Added `DragKind::MoveSplit` with `LeftRightResizeCursor`, silent dragging (no audition), amber `◄ | ►` handle (`"Dời · Đúp: Gộp"`), lazy `pushUndo()`, and live `"Chỗ cắt: Xs · LeftNote → RightNote"` tooltip.
+  - Guarded `mergeAdjacentNotes` (both Web & C++) so double-click merge only merges same-type blobs (`a.isGap === b.isGap`), while seam dragging works across voiced, sibilant, and gap boundaries.
+- **Made all empty/silent/unvoiced gap blobs clearly visible & editable (Web & Cubase VST3)** (`src/audio/pitchDetector.ts`, `src/components/PitchCanvas.tsx`, `Source/PitchEngine.cpp`, `Source/PluginEditor.cpp`, mirrored to `vst3/Source/`):
+  - Lowered minimum gap emission threshold from `30ms` → `10ms` so zero uncovered regions are cut off.
+  - Raised `envPeaks` floor for `isGap` blobs (`0.11..0.46` → `0.26..0.54`), removed skinny dog-bone I-beam flares (`seamMin = 0.28 * maxHalfH`), increased slate fill/outline contrast on both Dark & Classic themes, and skipped metallic pitch-target boxes on `isGap` blobs in C++ (matching Web).
 
 ### v1.2.16 (2026-12-23)
 - **Softened & localized Pitch Tool golden transition arc (`transition-smooth`)** (`src/audio/renderer.ts`, `src/components/PitchCanvas.tsx`):
@@ -115,9 +127,7 @@ Every `PitchNote` falls into one of three categories:
 ---
 
 ## 5. Next Ideas / Open Backlog for Future AI
-- Mirror the `v1.2.15`–`v1.2.16` Web upgrades into C++ `Source/` & `vst3/Source/` (then `diff -rq Source vst3/Source`):
-  - Localized gentle transition glide (`14..89ms`, `pow(pct, 1.45)`, `weight <= 0.36`, `cos²` ease) + calmer golden arc rendering & `0.38`/`0.14` drag sensitivity in `PitchEngine.cpp` + `PluginEditor.cpp`.
-  - Melodyne-style draggable separation boundary (`move-split`) in `PluginEditor.cpp` + `resliceAdjacentNotes` equivalent in `PitchEngine.cpp` (silent reslice, zero audio change).
+- Mirror the remaining `v1.2.15` Web DSP/UI upgrades into C++ `Source/` & `vst3/Source/` (then `diff -rq Source vst3/Source`):
   - Bidirectional clean-anchor pitch-mark locking, smooth `inGrainRate`/`halfWin` crossfade across `pitchRatio = 1.0`, bit-exact split seam bypass + symmetric overlapping crossfade, and integrated vibrato phase math (`evaluateVibratoState`) in C++ renderer.
   - `Rung gốc (modulationPct)` slider + `Phẳng` preset + live preview in C++ vibrato UI.
 - Wire the `separationSensitivity` slider (`0..100`) into the C++ JUCE editor/plugin parameters so Cubase ARA2 users can adjust vibrato cohesion vs melisma separation identically to the Web editor.

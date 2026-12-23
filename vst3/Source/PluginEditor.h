@@ -161,7 +161,7 @@ private:
                       float strokeBoost = 0.0f) const;
     void drawOrganicBlobPath(juce::Path& path, float x, float width, float cy, float maxHalfH,
                              const std::vector<float>& peaks, float gainScale,
-                             bool flatLeft, bool flatRight) const;
+                             bool flatLeft, bool flatRight, bool isGap = false) const;
     void getTransitionArcGeometry(const toneblob::NoteBlob& a, const toneblob::NoteBlob& b,
                                   double sr, const juce::Rectangle<float>& plot,
                                   float& ax, float& ay, float& bx, float& by,
@@ -261,6 +261,10 @@ private:
     int hoverMergeLeftIdx = -1;
     float hoverMergeX = -1.0f;
     float hoverMergeYMid = 0.0f;
+    int splitDragLeftIdx = -1;
+    int splitDragRightIdx = -1;
+    bool splitDragMutated = false;
+    bool transitionDidMutate = false;
 
     // Vovious-style Draw tool draft editing (hollow circle nodes + floating [✕ | ✓] bar)
     int draftCurveNoteIndex = -1;
@@ -351,6 +355,7 @@ private:
         NoteTiming,
         NoteResizeLeft,
         NoteResizeRight,
+        MoveSplit,
         Transition,
         DrawCurve,
         DragCurveNode,
