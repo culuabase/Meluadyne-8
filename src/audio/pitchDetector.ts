@@ -220,17 +220,22 @@ export function recomputeNoteSlice(
       rawFiltered.unshift({ t: 0, origDelta: boundaryPt.origDelta, amp: boundaryPt.amp });
     }
 
-    const avgDelta =
-      rawFiltered.length > 0
-        ? rawFiltered.reduce((acc, p) => acc + p.origDelta, 0) / rawFiltered.length
-        : 0;
+    // Amplitude-weighted pitch center so blobs snap decisively to the dominant pitch curve inside the slice
+    let wSum = 0;
+    let dSum = 0;
+    for (const p of rawFiltered) {
+      const w = Math.max(0.15, p.amp * p.amp);
+      wSum += w;
+      dSum += p.origDelta * w;
+    }
+    const avgDelta = wSum > 0 ? dSum / wSum : 0;
 
     const origMidi = sourceNote.origMidi + avgDelta;
     const normalizedContour: PitchContourPoint[] =
       rawFiltered.length >= 2
         ? rawFiltered.map((p) => ({
             t: p.t,
-            origDelta: Math.max(-6.0, Math.min(6.0, p.origDelta - avgDelta)),
+            origDelta: Math.max(-18.0, Math.min(18.0, p.origDelta - avgDelta)),
             amp: p.amp,
           }))
         : [
@@ -316,6 +321,253 @@ export function recomputeNoteSlice(
   };
 
   return [makeHalf(true), makeHalf(false)];
+}
+
+/**
+ * Melodyne-style non-destructive note separation boundary drag:
+ * Moves ONLY the cut point between two adjacent notes while recomputing both blobs'
+ * pitch centers & contours from their combined immutable snapshot so they jump smoothly
+ * along the pitch curve with ZERO change to the underlying audio.
+ */
+export function resliceAdjacentNotes(
+  leftInit: PitchNote,
+  rightInit: PitchNote,
+  requestedTimelineSplit: number,
+  minNoteDur = 0.04
+): [PitchNote, PitchNote] {
+  const totalStart = Math.min(leftInit.start, rightInit.start);
+  const totalEnd = Math.max(leftInit.end, rightInit.end);
+  const totalSpan = Math.max(0.01, totalEnd - totalStart);
+  const safeMin = Math.min(minNoteDur, totalSpan * 0.4);
+  const splitTime = Math.max(totalStart + safeMin, Math.min(totalEnd - safeMin, requestedTimelineSplit));
+
+  const oldSplit = (leftInit.end + rightInit.start) * 0.5;
+  const oldOrigSplit = (leftInit.origEnd + rightInit.origStart) * 0.5;
+
+  // Piecewise linear mapping from timeline cut to source audio cut:
+  // If neither note is time-stretched, origStart===start & origEnd===end so splitOrig===splitTime exactly.
+  let splitOrig: number;
+  if (splitTime <= oldSplit) {
+    const u = Math.max(0, Math.min(1, (splitTime - leftInit.start) / Math.max(1e-5, oldSplit - leftInit.start)));
+    splitOrig = leftInit.origStart + u * (oldOrigSplit - leftInit.origStart);
+  } else {
+    const u = Math.max(0, Math.min(1, (splitTime - oldSplit) / Math.max(1e-5, rightInit.end - oldSplit)));
+    splitOrig = oldOrigSplit + u * (rightInit.origEnd - oldOrigSplit);
+  }
+
+  const ratio = Math.max(0.001, Math.min(0.999, (splitTime - totalStart) / totalSpan));
+  const durL = Math.max(0.005, leftInit.end - leftInit.start);
+  const durR = Math.max(0.005, rightInit.end - rightInit.start);
+  const leftEndFrac = Math.max(0.001, Math.min(0.999, (leftInit.end - totalStart) / totalSpan));
+  const rightStartFrac = Math.max(0.001, Math.min(0.999, (rightInit.start - totalStart) / totalSpan));
+
+  // Build combined contour in absolute MIDI so the pitch curve stays rock-solid while dragging!
+  const absContour: Array<{ t: number; midi: number; amp: number }> = [];
+  const pushHalfContour = (n: PitchNote, t0: number, dur: number) => {
+    const src = n.contour && n.contour.length > 0
+      ? n.contour
+      : [{ t: 0, origDelta: 0, amp: 0.6 }, { t: 1, origDelta: 0, amp: 0.6 }];
+    for (const p of src) {
+      const nt = (t0 - totalStart + p.t * dur) / totalSpan;
+      const midi = n.origMidi + p.origDelta;
+      if (absContour.length === 0 || nt > absContour[absContour.length - 1].t + 1e-4) {
+        absContour.push({ t: nt, midi, amp: p.amp });
+      }
+    }
+  };
+  pushHalfContour(leftInit, leftInit.start, durL);
+  pushHalfContour(rightInit, rightInit.start, durR);
+  absContour.sort((a, b) => a.t - b.t);
+
+  const sampleAbsContour = (tNorm: number): { midi: number; amp: number } => {
+    if (absContour.length === 0) return { midi: leftInit.origMidi, amp: 0.6 };
+    if (tNorm <= absContour[0].t) return { midi: absContour[0].midi, amp: absContour[0].amp };
+    if (tNorm >= absContour[absContour.length - 1].t) {
+      const last = absContour[absContour.length - 1];
+      return { midi: last.midi, amp: last.amp };
+    }
+    for (let i = 0; i + 1 < absContour.length; i++) {
+      const a = absContour[i];
+      const b = absContour[i + 1];
+      if (tNorm >= a.t && tNorm <= b.t) {
+        const u = (tNorm - a.t) / Math.max(1e-6, b.t - a.t);
+        return { midi: a.midi + (b.midi - a.midi) * u, amp: a.amp + (b.amp - a.amp) * u };
+      }
+    }
+    const last = absContour[absContour.length - 1];
+    return { midi: last.midi, amp: last.amp };
+  };
+
+  // Helper to resample a combined array (peaks or sibilantMask) across [t0..t1]
+  const sampleCombinedSeries = (
+    lArr: number[] | undefined,
+    rArr: number[] | undefined,
+    fillL: number,
+    fillR: number,
+    t0: number,
+    t1: number,
+    buckets: number
+  ): number[] => {
+    const evalAt = (tNorm: number): number => {
+      if (tNorm <= leftEndFrac) {
+        if (!lArr || lArr.length === 0) return fillL;
+        if (lArr.length === 1) return lArr[0];
+        const u = Math.max(0, Math.min(1, tNorm / leftEndFrac));
+        const idx = u * (lArr.length - 1);
+        const i0 = Math.floor(idx);
+        const i1 = Math.min(lArr.length - 1, i0 + 1);
+        return lArr[i0] * (1 - (idx - i0)) + lArr[i1] * (idx - i0);
+      }
+      if (tNorm >= rightStartFrac) {
+        if (!rArr || rArr.length === 0) return fillR;
+        if (rArr.length === 1) return rArr[0];
+        const u = Math.max(0, Math.min(1, (tNorm - rightStartFrac) / Math.max(1e-4, 1 - rightStartFrac)));
+        const idx = u * (rArr.length - 1);
+        const i0 = Math.floor(idx);
+        const i1 = Math.min(rArr.length - 1, i0 + 1);
+        return rArr[i0] * (1 - (idx - i0)) + rArr[i1] * (idx - i0);
+      }
+      return 0;
+    };
+    const out = new Array<number>(buckets);
+    for (let b = 0; b < buckets; b++) {
+      const u = buckets > 1 ? b / (buckets - 1) : 0;
+      out[b] = evalAt(t0 + (t1 - t0) * u);
+    }
+    return out;
+  };
+
+  // Build combined customCurve in absolute MIDI if either side has one
+  let absCustom: Array<{ t: number; midi: number }> | null = null;
+  if (
+    (leftInit.customCurve && leftInit.customCurve.length >= 2) ||
+    (rightInit.customCurve && rightInit.customCurve.length >= 2)
+  ) {
+    absCustom = [];
+    if (leftInit.customCurve && leftInit.customCurve.length >= 2) {
+      for (const nd of leftInit.customCurve) {
+        absCustom.push({
+          t: (leftInit.start - totalStart + nd.t * durL) / totalSpan,
+          midi: leftInit.targetMidi + nd.offset,
+        });
+      }
+    }
+    if (rightInit.customCurve && rightInit.customCurve.length >= 2) {
+      for (const nd of rightInit.customCurve) {
+        absCustom.push({
+          t: (rightInit.start - totalStart + nd.t * durR) / totalSpan,
+          midi: rightInit.targetMidi + nd.offset,
+        });
+      }
+    }
+    absCustom.sort((a, b) => a.t - b.t);
+  }
+
+  const boundarySample = sampleAbsContour(ratio);
+  const leftPitchShift = leftInit.targetMidi - leftInit.origMidi;
+  const rightPitchShift = rightInit.targetMidi - rightInit.origMidi;
+  const hasAnyMask =
+    Boolean(leftInit.sibilantMask && leftInit.sibilantMask.length > 0) ||
+    Boolean(rightInit.sibilantMask && rightInit.sibilantMask.length > 0);
+
+  const buildSide = (isLeft: boolean): PitchNote => {
+    const base = isLeft ? leftInit : rightInit;
+    const shift = isLeft ? leftPitchShift : rightPitchShift;
+    const t0 = isLeft ? 0 : ratio;
+    const t1 = isLeft ? ratio : 1;
+    const sideSpan = Math.max(1e-4, t1 - t0);
+    const start = isLeft ? totalStart : splitTime;
+    const end = isLeft ? splitTime : totalEnd;
+    const origStart = isLeft ? leftInit.origStart : splitOrig;
+    const origEnd = isLeft ? splitOrig : rightInit.origEnd;
+
+    const slicedAbs = absContour
+      .filter((p) => (isLeft ? p.t < ratio - 1e-4 : p.t > ratio + 1e-4))
+      .map((p) => ({
+        t: (p.t - t0) / sideSpan,
+        midi: p.midi,
+        amp: p.amp,
+      }));
+    if (isLeft) {
+      slicedAbs.push({ t: 1, midi: boundarySample.midi, amp: boundarySample.amp });
+      if (slicedAbs.length === 1 || slicedAbs[0].t > 0.001) {
+        const s0 = sampleAbsContour(0);
+        slicedAbs.unshift({ t: 0, midi: s0.midi, amp: s0.amp });
+      }
+    } else {
+      slicedAbs.unshift({ t: 0, midi: boundarySample.midi, amp: boundarySample.amp });
+      if (slicedAbs.length === 1 || slicedAbs[slicedAbs.length - 1].t < 0.999) {
+        const s1 = sampleAbsContour(1);
+        slicedAbs.push({ t: 1, midi: s1.midi, amp: s1.amp });
+      }
+    }
+
+    // Amplitude-weighted pitch center: jumps cleanly onto the slice's dominant pitch curve!
+    let wSum = 0;
+    let mSum = 0;
+    for (const p of slicedAbs) {
+      const w = Math.max(0.15, p.amp * p.amp);
+      wSum += w;
+      mSum += p.midi * w;
+    }
+    const newOrigMidi = wSum > 0 ? mSum / wSum : base.origMidi;
+    const newTargetMidi = newOrigMidi + shift;
+
+    const contour: PitchContourPoint[] = slicedAbs.map((p) => ({
+      t: Math.max(0, Math.min(1, p.t)),
+      origDelta: Math.max(-18.0, Math.min(18.0, p.midi - newOrigMidi)),
+      amp: p.amp,
+    }));
+
+    const buckets = Math.max(16, Math.min(72, Math.round((end - start) * 70)));
+    const waveformPeaks = sampleCombinedSeries(
+      leftInit.waveformPeaks,
+      rightInit.waveformPeaks,
+      0.2,
+      0.2,
+      t0,
+      t1,
+      buckets
+    );
+    const sibilantMask = hasAnyMask
+      ? sampleCombinedSeries(
+          leftInit.sibilantMask,
+          rightInit.sibilantMask,
+          leftInit.isSibilant ? 1 : 0,
+          rightInit.isSibilant ? 1 : 0,
+          t0,
+          t1,
+          buckets
+        )
+      : undefined;
+
+    let customCurve = undefined;
+    if (absCustom && absCustom.length >= 2) {
+      const slicedC = absCustom
+        .filter((nd) => nd.t >= t0 + 0.002 && nd.t <= t1 - 0.002)
+        .map((nd) => ({
+          t: Number(Math.max(0, Math.min(1, (nd.t - t0) / sideSpan)).toFixed(4)),
+          offset: Number(Math.max(-6, Math.min(6, nd.midi - newTargetMidi)).toFixed(3)),
+        }));
+      if (slicedC.length >= 2) customCurve = slicedC;
+    }
+
+    return {
+      ...base,
+      start,
+      end,
+      origStart,
+      origEnd,
+      origMidi: newOrigMidi,
+      targetMidi: newTargetMidi,
+      contour,
+      waveformPeaks,
+      sibilantMask,
+      customCurve,
+    };
+  };
+
+  return [buildSide(true), buildSide(false)];
 }
 
 /**

@@ -4,39 +4,55 @@ import { extractMonoChannel } from './pitchDetector';
 
 export const DEFAULT_VIBRATO_PARAMS: VibratoParams = {
   enabled: true,
-  depthCents: 42,
-  onsetPct: 38,
-  rateHz: 5.5,
-  naturalPct: 72,
-  fadeInPct: 45,
+  depthCents: 38,
+  onsetPct: 40,
+  rateHz: 5.4,
+  naturalPct: 80,
+  fadeInPct: 52,
   tailDropCents: -8,
 };
 
-export const VIBRATO_PRESETS: Array<{ id: string; label: string; params: VibratoParams }> = [
+export const VIBRATO_PRESETS: Array<{
+  id: string;
+  label: string;
+  params: VibratoParams;
+  suggestedOrigModPct?: number;
+}> = [
   {
     id: 'natural',
     label: 'Tự nhiên',
-    params: { enabled: true, depthCents: 38, onsetPct: 42, rateHz: 5.4, naturalPct: 78, fadeInPct: 50, tailDropCents: -6 },
+    params: { enabled: true, depthCents: 38, onsetPct: 42, rateHz: 5.4, naturalPct: 82, fadeInPct: 54, tailDropCents: -6 },
+    suggestedOrigModPct: 45,
   },
   {
     id: 'ballad',
     label: 'Ballad',
-    params: { enabled: true, depthCents: 54, onsetPct: 32, rateHz: 5.1, naturalPct: 85, fadeInPct: 62, tailDropCents: -14 },
+    params: { enabled: true, depthCents: 52, onsetPct: 30, rateHz: 5.0, naturalPct: 88, fadeInPct: 64, tailDropCents: -14 },
+    suggestedOrigModPct: 30,
   },
   {
     id: 'pop',
     label: 'Pop',
-    params: { enabled: true, depthCents: 30, onsetPct: 48, rateHz: 6.0, naturalPct: 55, fadeInPct: 38, tailDropCents: 0 },
+    params: { enabled: true, depthCents: 28, onsetPct: 48, rateHz: 6.0, naturalPct: 60, fadeInPct: 42, tailDropCents: 0 },
+    suggestedOrigModPct: 40,
   },
   {
     id: 'rnb',
     label: 'R&B',
-    params: { enabled: true, depthCents: 68, onsetPct: 26, rateHz: 6.4, naturalPct: 70, fadeInPct: 35, tailDropCents: -18 },
+    params: { enabled: true, depthCents: 66, onsetPct: 24, rateHz: 6.3, naturalPct: 76, fadeInPct: 36, tailDropCents: -18 },
+    suggestedOrigModPct: 25,
+  },
+  {
+    id: 'flat',
+    label: 'Phẳng',
+    params: { enabled: false, depthCents: 0, onsetPct: 40, rateHz: 5.4, naturalPct: 50, fadeInPct: 45, tailDropCents: 0 },
+    suggestedOrigModPct: 0,
   },
   {
     id: 'off',
-    label: 'Tắt rung',
-    params: { enabled: false, depthCents: 0, onsetPct: 40, rateHz: 5.5, naturalPct: 50, fadeInPct: 45, tailDropCents: 0 },
+    label: 'Gốc',
+    params: { enabled: false, depthCents: 0, onsetPct: 40, rateHz: 5.4, naturalPct: 50, fadeInPct: 45, tailDropCents: 0 },
+    suggestedOrigModPct: 100,
   },
 ];
 
@@ -51,50 +67,78 @@ function noteSeed(id: string): number {
 }
 
 /**
+ * Shared phase & envelope state for synthesized tail vibrato so pitch oscillation
+ * and diaphragm amplitude swell stay 100% phase-locked even on very long notes.
+ */
+function evaluateVibratoState(
+  note: Pick<PitchNote, 'id' | 'start' | 'end' | 'vibrato'>,
+  tNorm: number
+): {
+  active: boolean;
+  phase: number;
+  fadeInEnv: number;
+  tailTaper: number;
+  ampJitter: number;
+  durScale: number;
+  localT: number;
+  nat: number;
+} | null {
+  const vib = note.vibrato;
+  if (!vib || !vib.enabled || (vib.depthCents <= 0.1 && Math.abs(vib.tailDropCents) <= 0.1)) {
+    return null;
+  }
+
+  const onset = clamp(vib.onsetPct / 100, 0, 0.92);
+  if (tNorm <= onset) return null;
+
+  const span = Math.max(0.05, 1 - onset);
+  const localT = clamp((tNorm - onset) / span, 0, 1);
+  const noteDur = Math.max(0.08, note.end - note.start);
+  const elapsedSec = localT * span * noteDur;
+  const seed = noteSeed(note.id) * 6.283185;
+  const nat = clamp(vib.naturalPct / 100, 0, 1);
+
+  // Softly attenuate vibrato on very short passing syllables so they never warble unnaturally
+  const durScale = clamp((noteDur - 0.12) / 0.22, 0.2, 1.0);
+
+  // Smooth C1 S-curve fade-in envelope after onset (minimum gentle ramp prevents onset clicks)
+  const fadeFrac = clamp(vib.fadeInPct / 100, 0.08, 0.95);
+  const rawIn = clamp(localT / fadeFrac, 0, 1);
+  const fadeInEnv = 0.5 - 0.5 * Math.cos(rawIn * Math.PI);
+
+  // Gentle vocal release taper on the final 14% of the note
+  const tailTaper = localT > 0.86 ? 1 - nat * 0.28 * ((localT - 0.86) / 0.14) : 1;
+
+  // Bounded integrated phase deviation keeps instantaneous frequency musical on long notes
+  const phase =
+    2 * Math.PI * vib.rateHz * elapsedSec +
+    nat * (0.42 * localT * localT - 0.26 * localT + 0.16 * Math.sin(elapsedSec * 1.9 + seed));
+  const ampJitter = 1 + nat * 0.16 * Math.sin(elapsedSec * 2.7 + seed * 1.7);
+
+  return { active: true, phase, fadeInEnv, tailTaper, ampJitter, durScale, localT, nat };
+}
+
+/**
  * Evaluate synthesized tail vibrato offset (in semitones) at normalized position t [0..1].
- * Includes onset delay, smooth cosine fade-in, organic rate/amplitude jitter, and tail release drop.
+ * Includes onset delay, smooth cosine fade-in, bounded organic phase/amplitude jitter, and tail release drop.
  */
 export function evaluateTailVibratoOffset(
   note: Pick<PitchNote, 'id' | 'start' | 'end' | 'vibrato'>,
   tNorm: number
 ): number {
+  const st = evaluateVibratoState(note, tNorm);
   const vib = note.vibrato;
-  if (!vib || !vib.enabled || (vib.depthCents <= 0.1 && Math.abs(vib.tailDropCents) <= 0.1)) {
-    return 0;
-  }
+  if (!st || !vib) return 0;
 
-  const onset = clamp(vib.onsetPct / 100, 0, 0.92);
-  if (tNorm <= onset) return 0;
+  // Slight organic harmonic warmth so vibrato feels sung rather than a sterile sine LFO
+  const wave = Math.sin(st.phase) + st.nat * 0.075 * Math.sin(st.phase * 2 + 0.35);
+  const vibSemitones = (vib.depthCents / 100) * st.durScale * st.fadeInEnv * st.tailTaper * st.ampJitter * wave;
 
-  const span = Math.max(0.05, 1 - onset);
-  const localT = clamp((tNorm - onset) / span, 0, 1);
-  const noteDur = Math.max(0.12, note.end - note.start);
-  const elapsedSec = localT * span * noteDur;
-  const seed = noteSeed(note.id) * 6.283185;
-  const nat = clamp(vib.naturalPct / 100, 0, 1);
-
-  // Smooth S-curve fade-in envelope after onset
-  const fadeFrac = clamp(vib.fadeInPct / 100, 0.04, 0.95);
-  const rawIn = clamp(localT / fadeFrac, 0, 1);
-  const fadeInEnv = 0.5 - 0.5 * Math.cos(rawIn * Math.PI);
-
-  // Gentle vocal release taper on the very end of the note (prevents abrupt mechanical stop)
-  const tailTaper = localT > 0.88 ? 1 - nat * 0.25 * ((localT - 0.88) / 0.12) : 1;
-
-  // Natural human vibrato accelerates slightly after onset & adds subtle organic breath swell
-  const rateMod = 1 + nat * (0.09 * (localT - 0.35) + 0.045 * Math.sin(elapsedSec * 2.1 + seed));
-  const phase = 2 * Math.PI * vib.rateHz * elapsedSec * rateMod;
-  const ampJitter = 1 + nat * 0.18 * Math.sin(elapsedSec * 3.1 + seed * 1.7);
-
-  // Slight organic harmonic color so vibrato feels sung rather than pure synth sine
-  const wave = Math.sin(phase) + nat * 0.09 * Math.sin(phase * 2 + 0.4);
-  const vibSemitones = (vib.depthCents / 100) * fadeInEnv * tailTaper * ampJitter * wave;
-
-  // Optional tail pitch fall-off / lift in final 28% of the note
-  const dropStart = 0.62;
+  // Optional tail pitch fall-off / lift in final 36% of the vibrato region
+  const dropStart = 0.64;
   let dropSemitones = 0;
-  if (localT > dropStart && Math.abs(vib.tailDropCents) > 0.1) {
-    const dt = (localT - dropStart) / (1 - dropStart);
+  if (st.localT > dropStart && Math.abs(vib.tailDropCents) > 0.1) {
+    const dt = (st.localT - dropStart) / (1 - dropStart);
     dropSemitones = (vib.tailDropCents / 100) * (dt * dt);
   }
 
@@ -102,21 +146,16 @@ export function evaluateTailVibratoOffset(
 }
 
 /**
- * Subtle vocal amplitude swell synced with tail vibrato (classic human diaphragm pulsing).
+ * Subtle vocal amplitude swell phase-locked with tail vibrato (classic human diaphragm pulsing).
  */
 export function evaluateVibratoAmpMod(note: PitchNote, tNorm: number): number {
   const vib = note.vibrato;
   if (!vib || !vib.enabled || vib.depthCents <= 1 || vib.naturalPct <= 1) return 1;
-  const onset = clamp(vib.onsetPct / 100, 0, 0.92);
-  if (tNorm <= onset) return 1;
-  const span = Math.max(0.05, 1 - onset);
-  const localT = clamp((tNorm - onset) / span, 0, 1);
-  const noteDur = Math.max(0.12, note.end - note.start);
-  const elapsedSec = localT * span * noteDur;
-  const fadeFrac = clamp(vib.fadeInPct / 100, 0.04, 0.95);
-  const fadeIn = clamp(localT / fadeFrac, 0, 1);
-  const depthDb = clamp((vib.depthCents / 100) * 1.35 * (vib.naturalPct / 100), 0, 2.2) * fadeIn;
-  return dbToLinear(depthDb * Math.sin(2 * Math.PI * vib.rateHz * elapsedSec + 0.35));
+  const st = evaluateVibratoState(note, tNorm);
+  if (!st) return 1;
+  const depthDb =
+    clamp((vib.depthCents / 100) * 1.15 * st.nat * st.durScale, 0, 1.8) * st.fadeInEnv * st.tailTaper;
+  return dbToLinear(depthDb * Math.sin(st.phase + 0.35));
 }
 
 /**
@@ -684,77 +723,118 @@ function buildPitchMarks(
     return clamp(sampleRate / hz, minPeriod, maxPeriod);
   };
 
-  // Search initial epoch near the start of the note
-  const firstPeriod = getPriorPeriodAt(origStartIdx);
-  const firstEnd = Math.min(src.length - 2, origStartIdx + Math.round(firstPeriod * 1.15));
-  let firstPos = origStartIdx;
-  let bestFirstVal = -Infinity;
-  for (let i = Math.max(1, origStartIdx); i < firstEnd; i++) {
-    const s = (0.25 * src[i - 1] + 0.5 * src[i] + 0.25 * src[i + 1]) * sign;
-    if (s > bestFirstVal) {
-      bestFirstVal = s;
-      firstPos = i;
+  // Anchor pitch mark tracking at the highest-energy voiced region in the note center,
+  // then walk both backward and forward so noisy consonant attacks never corrupt epoch locking!
+  const anchorLo = origStartIdx + Math.floor(origLen * 0.25);
+  const anchorHi = Math.max(anchorLo + 1, origStartIdx + Math.floor(origLen * 0.75));
+  const anchorPeriod = getPriorPeriodAt(Math.floor((anchorLo + anchorHi) * 0.5));
+  let anchorCenter = Math.floor((anchorLo + anchorHi) * 0.5);
+  let bestAnchorEnergy = -1;
+  const scanStep = Math.max(32, Math.floor(anchorPeriod * 0.5));
+  const winE = Math.min(origLen, Math.max(64, Math.round(anchorPeriod * 1.5)));
+  for (let i = anchorLo; i + winE <= anchorHi; i += scanStep) {
+    let e = 0;
+    for (let k = 0; k < winE; k += 4) e += src[i + k] * src[i + k];
+    if (e > bestAnchorEnergy) {
+      bestAnchorEnergy = e;
+      anchorCenter = i + Math.floor(winE * 0.5);
     }
   }
 
-  const marks: PitchMark[] = [];
-  let currPos = firstPos;
-  let claritySum = 0;
-
-  // Walk slightly beyond origEndIdx so tail grains stay smoothly anchored
-  const limitIdx = Math.min(src.length - 2, origEndIdx + Math.round(firstPeriod));
-  let safety = 0;
-  const maxMarks = Math.ceil((limitIdx - origStartIdx) / minPeriod) + 8;
-
-  while (currPos < limitIdx && safety++ < maxMarks) {
-    const priorT0 = getPriorPeriodAt(currPos);
-    const ref = refineLocalPeriod(src, currPos, priorT0, minPeriod, maxPeriod);
-    const localT0 = ref.clarity > 0.42 ? ref.period : priorT0;
-
-    // Parabolic sub-sample refinement of the epoch peak
-    let refinedPos = currPos;
-    const ci = Math.round(currPos);
-    if (ci > 0 && ci < src.length - 1) {
-      const y0 = src[ci - 1] * sign;
-      const y1 = src[ci] * sign;
-      const y2 = src[ci + 1] * sign;
-      const denom = 2 * (2 * y1 - y0 - y2);
-      if (Math.abs(denom) > 1e-6) {
-        refinedPos = ci + clamp((y2 - y0) / denom, -0.5, 0.5);
-      }
+  const refineEpoch = (idx: number): number => {
+    const ci = clamp(Math.round(idx), 1, src.length - 2);
+    const y0 = src[ci - 1] * sign;
+    const y1 = src[ci] * sign;
+    const y2 = src[ci + 1] * sign;
+    const denom = 2 * (2 * y1 - y0 - y2);
+    if (Math.abs(denom) > 1e-6) {
+      return ci + clamp((y2 - y0) / denom, -0.5, 0.5);
     }
+    return ci;
+  };
 
-    marks.push({ pos: refinedPos, period: localT0, clarity: ref.clarity });
-    claritySum += ref.clarity;
-
-    const expectedNext = currPos + localT0;
-    if (expectedNext >= limitIdx) break;
-
-    const sLo = Math.max(Math.floor(currPos + localT0 * 0.76), 1);
-    const sHi = Math.min(Math.ceil(currPos + localT0 * 1.24), src.length - 2);
-    if (sHi <= sLo) {
-      currPos = expectedNext;
-      continue;
-    }
-
-    let bestIdx = Math.round(expectedNext);
+  const lockBestPeakNear = (expected: number, localT0: number, dirSign: 1 | -1): number => {
+    const sLo = Math.max(1, Math.floor(expected - localT0 * 0.24));
+    const sHi = Math.min(src.length - 2, Math.ceil(expected + localT0 * 0.24));
+    if (sHi <= sLo) return expected;
+    let bestIdx = clamp(Math.round(expected), sLo, sHi);
     let bestScore = -Infinity;
     const sigmaInv = 1 / Math.max(4, localT0 * 0.16);
     for (let i = sLo; i <= sHi; i++) {
-      // Gentle 3-tap smoothing prevents high-frequency grit from stealing the epoch lock
       const smoothed = (0.25 * src[i - 1] + 0.5 * src[i] + 0.25 * src[i + 1]) * sign;
-      const dist = (i - expectedNext) * sigmaInv;
+      const dist = (i - expected) * sigmaInv;
       const weight = Math.exp(-0.5 * dist * dist);
-      // Combine signed peak energy + soft distance weighting
-      const score = smoothed * (0.45 + 0.55 * weight) + Math.abs(smoothed) * 0.12 * weight;
+      const score = smoothed * (0.45 + 0.55 * weight) + Math.abs(smoothed) * 0.1 * weight;
       if (score > bestScore) {
         bestScore = score;
         bestIdx = i;
       }
     }
-    currPos = bestIdx;
+    // Safety guard keeps directional progression monotonic
+    if (dirSign > 0 && bestIdx <= expected - localT0 * 0.45) return Math.round(expected);
+    if (dirSign < 0 && bestIdx >= expected + localT0 * 0.45) return Math.round(expected);
+    return bestIdx;
+  };
+
+  // Pick strongest dominant-polarity peak within 1 period around the anchor
+  const anchorStart = Math.max(1, anchorCenter - Math.round(anchorPeriod * 0.6));
+  const anchorEnd = Math.min(src.length - 2, anchorCenter + Math.round(anchorPeriod * 0.6));
+  let anchorPos = anchorCenter;
+  let bestAnchorPeak = -Infinity;
+  for (let i = anchorStart; i < anchorEnd; i++) {
+    const s = (0.25 * src[i - 1] + 0.5 * src[i] + 0.25 * src[i + 1]) * sign;
+    if (s > bestAnchorPeak) {
+      bestAnchorPeak = s;
+      anchorPos = i;
+    }
   }
 
+  const walkDirection = (
+    startPos: number,
+    endBound: number,
+    dir: 1 | -1
+  ): { list: PitchMark[]; cSum: number } => {
+    const list: PitchMark[] = [];
+    let cSum = 0;
+    let currPos = startPos;
+    let prevT0 = getPriorPeriodAt(startPos);
+    const maxSteps = Math.ceil(Math.abs(endBound - startPos) / minPeriod) + 8;
+    let safety = 0;
+    while ((dir > 0 ? currPos < endBound : currPos > endBound) && safety++ < maxSteps) {
+      const priorT0 = getPriorPeriodAt(currPos);
+      const ref = refineLocalPeriod(src, currPos, priorT0, minPeriod, maxPeriod);
+      const rawT0 = ref.clarity > 0.4 ? ref.period : priorT0;
+      // Gentle period smoothing suppresses cyclic harmonic buzz on steady vowels & vibrato
+      const localT0 = safety === 1 ? rawT0 : prevT0 * 0.32 + rawT0 * 0.68;
+      prevT0 = localT0;
+
+      list.push({ pos: refineEpoch(currPos), period: localT0, clarity: ref.clarity });
+      cSum += ref.clarity;
+
+      const expectedNext = currPos + dir * localT0;
+      if (dir > 0 ? expectedNext >= endBound : expectedNext <= endBound) break;
+      const nextIdx = lockBestPeakNear(expectedNext, localT0, dir);
+      if (dir > 0 && nextIdx <= currPos + minPeriod * 0.4) {
+        currPos = expectedNext;
+      } else if (dir < 0 && nextIdx >= currPos - minPeriod * 0.4) {
+        currPos = expectedNext;
+      } else {
+        currPos = nextIdx;
+      }
+    }
+    return { list, cSum };
+  };
+
+  const fwdLimit = Math.min(src.length - 2, origEndIdx + Math.round(anchorPeriod));
+  const bwdLimit = Math.max(1, origStartIdx - Math.round(anchorPeriod));
+  const fwd = walkDirection(anchorPos, fwdLimit, 1);
+  const bwd = walkDirection(anchorPos, bwdLimit, -1);
+
+  const marks: PitchMark[] = [];
+  for (let i = bwd.list.length - 1; i >= 1; i--) marks.push(bwd.list[i]);
+  for (let i = 0; i < fwd.list.length; i++) marks.push(fwd.list[i]);
+
+  const claritySum = fwd.cSum + bwd.cSum - (bwd.list.length > 0 ? bwd.list[0].clarity : 0);
   const avgClarity = marks.length > 0 ? claritySum / marks.length : 0;
   return { marks, avgClarity };
 }
@@ -813,11 +893,33 @@ function renderWsolaNote(
     // Cross-correlate the incoming grain head with the already-rendered buffer tail to eliminate phase flanging
     let bestCenter = nominalCenter;
     if (prevBestSrcEnd >= 0 && pos > 0) {
-      const ovLen = Math.min(128, Math.floor(hopOut * 0.8), noteOutLen - pos);
+      const ovLen = Math.min(256, Math.floor(hopOut * 0.9), noteOutLen - pos);
       let bestCorr = -Infinity;
-      const step = ovLen > 64 ? 2 : 1;
+      const step = ovLen > 96 ? 2 : 1;
       for (let off = -searchRadius; off <= searchRadius; off += 2) {
         const candCenter = nominalCenter + off;
+        let dot = 0;
+        let eA = 0;
+        let eB = 0;
+        for (let k = 0; k < ovLen; k += step) {
+          const destIdx = pos + k;
+          const prevSample = normBuf[destIdx] > 1e-4 ? localBuf[destIdx] / normBuf[destIdx] : 0;
+          const candSample = sampleCubic(srcMono, candCenter + (k - halfG) * pitchRatio);
+          dot += prevSample * candSample;
+          eA += prevSample * prevSample;
+          eB += candSample * candSample;
+        }
+        const denom = Math.sqrt(eA * eB);
+        const corr = denom > 1e-9 ? dot / denom : 0;
+        if (corr > bestCorr) {
+          bestCorr = corr;
+          bestCenter = candCenter;
+        }
+      }
+      // Fine 1-sample phase refinement around coarse match eliminates high-frequency flanging
+      const coarseBase = bestCenter;
+      for (const delta of [-1, 1]) {
+        const candCenter = coarseBase + delta;
         let dot = 0;
         let eA = 0;
         let eB = 0;
@@ -880,64 +982,144 @@ export function renderEditedAudioBuffer(
   }
   for (let i = 0; i < covered.length; i++) {
     if (!covered[i]) {
-      out[i] = srcMono[i] * 0.96;
+      out[i] = srcMono[i];
     }
   }
 
   const sortedNotes = [...notes].sort((a, b) => a.start - b.start);
-  for (let nIdx = 0; nIdx < sortedNotes.length; nIdx++) {
-    const note = sortedNotes[nIdx];
+
+  // Precompute per-note edit state so touching split seams can crossfade seamlessly
+  // (and stay 100% bit-exact untouched when neither side of a split is audio-edited!).
+  const noteMeta = sortedNotes.map((note, nIdx) => {
     const prevNote = nIdx > 0 ? sortedNotes[nIdx - 1] : null;
     const nextNote = nIdx < sortedNotes.length - 1 ? sortedNotes[nIdx + 1] : null;
     const origStartIdx = Math.max(0, Math.floor(note.origStart * sr));
     const origEndIdx = Math.min(srcMono.length, Math.floor(note.origEnd * sr));
-    if (origEndIdx <= origStartIdx) continue;
-    const origLen = origEndIdx - origStartIdx;
-
+    const origLen = Math.max(0, origEndIdx - origStartIdx);
     const outStartIdx = Math.max(0, Math.floor(note.start * sr));
     const outEndIdx = Math.min(outLen, Math.floor(note.end * sr));
-    if (outStartIdx >= outLen || outEndIdx <= outStartIdx) continue;
-    const noteOutLen = outEndIdx - outStartIdx;
-    const linearGain = dbToLinear(note.gainDb);
+    const noteOutLen = Math.max(0, outEndIdx - outStartIdx);
 
-    // Check average/peak shift & whether the note is completely unedited (bit-exact bypass!)
     let maxAbsShift = 0;
     let avgShift = 0;
-    const probeSteps = 16;
-    for (let k = 0; k <= probeSteps; k++) {
-      const sh = evaluateNotePitchOffset(note, k / probeSteps, prevNote, nextNote);
-      avgShift += sh;
-      const a = Math.abs(sh);
-      if (a > maxAbsShift) maxAbsShift = a;
+    if (!note.isGap && !note.isSibilant) {
+      const probeSteps = 16;
+      for (let k = 0; k <= probeSteps; k++) {
+        const sh = evaluateNotePitchOffset(note, k / probeSteps, prevNote, nextNote);
+        avgShift += sh;
+        const a = Math.abs(sh);
+        if (a > maxAbsShift) maxAbsShift = a;
+      }
+      avgShift /= probeSteps + 1;
     }
-    avgShift /= probeSteps + 1;
 
-    const hasCustomCurve = Boolean(note.customCurve && note.customCurve.length >= 2);
+    const hasCustomCurve = Boolean(!note.isGap && !note.isSibilant && note.customCurve && note.customCurve.length >= 2);
+    const hasTailVib = Boolean(
+      !note.isGap &&
+        !note.isSibilant &&
+        note.vibrato &&
+        note.vibrato.enabled &&
+        (note.vibrato.depthCents > 0.1 || Math.abs(note.vibrato.tailDropCents) > 0.1)
+    );
     const attackPct = note.attackPct ?? 100;
     const isUneditedTiming = Math.abs(noteOutLen - origLen) <= 2 && Math.abs(outStartIdx - origStartIdx) <= 2;
-    const isUneditedPitch = maxAbsShift < 0.008 && Math.abs(note.formantShift) < 0.05;
+    const isUneditedPitch =
+      note.isGap ||
+      note.isSibilant ||
+      (maxAbsShift < 0.008 && Math.abs(note.formantShift) < 0.05 && !hasCustomCurve && !hasTailVib);
+    const isUneditedDSP = isUneditedTiming && isUneditedPitch;
+    const isUneditedGainAndAttack =
+      Math.abs(note.gainDb) < 0.01 &&
+      Math.abs(note.sibilantGainDb ?? 0) < 0.01 &&
+      Math.abs(attackPct - 100) < 6;
+    const isFullyUnedited = isUneditedDSP && isUneditedGainAndAttack;
 
-    const localBuf = new Float32Array(noteOutLen);
+    return {
+      note,
+      prevNote,
+      nextNote,
+      origStartIdx,
+      origEndIdx,
+      origLen,
+      outStartIdx,
+      outEndIdx,
+      noteOutLen,
+      maxAbsShift,
+      avgShift,
+      hasCustomCurve,
+      hasTailVib,
+      attackPct,
+      isUneditedDSP,
+      isFullyUnedited,
+    };
+  });
+
+  // Gentle 28 Hz DC blocker to keep pitch swings completely free of sub-bass thumps
+  const dcR = Math.exp((-2 * Math.PI * 28) / sr);
+
+  for (let nIdx = 0; nIdx < noteMeta.length; nIdx++) {
+    const m = noteMeta[nIdx];
+    const { note, prevNote, nextNote, origStartIdx, origEndIdx, origLen, outStartIdx, outEndIdx, noteOutLen, maxAbsShift, avgShift, hasCustomCurve, attackPct, isUneditedDSP, isFullyUnedited } = m;
+    if (origEndIdx <= origStartIdx || outStartIdx >= outLen || outEndIdx <= outStartIdx) continue;
+
+    const prevMeta = nIdx > 0 ? noteMeta[nIdx - 1] : null;
+    const nextMeta = nIdx < noteMeta.length - 1 ? noteMeta[nIdx + 1] : null;
+
+    const touchPrev = Boolean(prevNote && Math.abs(note.start - prevNote.end) <= 0.004);
+    const touchNext = Boolean(nextNote && Math.abs(nextNote.start - note.end) <= 0.004);
+    const sameOrigPrev = Boolean(touchPrev && prevNote && Math.abs(note.origStart - prevNote.origEnd) <= 0.004);
+    const sameOrigNext = Boolean(touchNext && nextNote && Math.abs(nextNote.origStart - note.origEnd) <= 0.004);
+
+    // Bit-exact continuity across any split boundary when both sides are untouched audio!
+    const exactBypassLeft = Boolean(sameOrigPrev && isFullyUnedited && prevMeta?.isFullyUnedited);
+    const exactBypassRight = Boolean(sameOrigNext && isFullyUnedited && nextMeta?.isFullyUnedited);
+
+    // For edited touching notes, extend render symmetrically so fade-out + fade-in truly overlap (wA + wB === 1.0)
+    const maxSeamXfade = Math.round(sr * 0.005); // 5ms half-width -> 10ms silky crossfade
+    const padLeft =
+      touchPrev && !exactBypassLeft && sameOrigPrev
+        ? Math.min(
+            maxSeamXfade,
+            outStartIdx,
+            origStartIdx,
+            Math.floor(noteOutLen * 0.25),
+            Math.floor((prevMeta?.noteOutLen ?? 0) * 0.25)
+          )
+        : 0;
+    const padRight =
+      touchNext && !exactBypassRight && sameOrigNext
+        ? Math.min(
+            maxSeamXfade,
+            outLen - outEndIdx,
+            srcMono.length - origEndIdx,
+            Math.floor(noteOutLen * 0.25),
+            Math.floor((nextMeta?.noteOutLen ?? 0) * 0.25)
+          )
+        : 0;
+
+    const effOrigStart = origStartIdx - padLeft;
+    const effOrigEnd = origEndIdx + padRight;
+    const effOrigLen = effOrigEnd - effOrigStart;
+    const effOutStart = outStartIdx - padLeft;
+    const effOutLen = noteOutLen + padLeft + padRight;
+
+    const linearGain = dbToLinear(note.gainDb);
+    const localBuf = new Float32Array(effOutLen);
     let avgInGrainRate = 1.0;
 
-    if (
-      isUneditedTiming &&
-      isUneditedPitch &&
-      !hasCustomCurve &&
-      (!note.vibrato || !note.vibrato.enabled)
-    ) {
-      // Bit-exact zero-distortion pass-through for untouched notes
-      for (let i = 0; i < noteOutLen; i++) {
-        const sIdx = origStartIdx + i;
-        localBuf[i] = sIdx < srcMono.length ? srcMono[sIdx] : 0;
+    if (isUneditedDSP) {
+      // Bit-exact zero-distortion pass-through for untouched notes (and untouched gap/sibilant slices)
+      for (let i = 0; i < effOutLen; i++) {
+        const sIdx = effOrigStart + i;
+        localBuf[i] = sIdx >= 0 && sIdx < srcMono.length ? srcMono[sIdx] : 0;
       }
     } else {
-      const normBuf = new Float32Array(noteOutLen);
+      const normBuf = new Float32Array(effOutLen);
 
       if (note.isSibilant || note.isGap) {
-        renderWsolaNote(srcMono, localBuf, normBuf, origStartIdx, origLen, noteOutLen, sr, note, prevNote, nextNote);
+        renderWsolaNote(srcMono, localBuf, normBuf, effOrigStart, effOrigLen, effOutLen, sr, note, prevNote, nextNote);
       } else {
-        const { marks, avgClarity } = buildPitchMarks(srcMono, origStartIdx, origEndIdx, sr, note);
+        const { marks, avgClarity } = buildPitchMarks(srcMono, effOrigStart, effOrigEnd, sr, note);
 
         if (marks.length >= 3 && avgClarity >= 0.34) {
           // True sub-sample formant-preserving TD-PSOLA synthesis
@@ -946,16 +1128,17 @@ export function renderEditedAudioBuffer(
           let grainCount = 0;
           let lastShift = avgShift;
 
-          while (synPos < noteOutLen) {
-            const tNorm = noteOutLen > 1 ? clamp(synPos / (noteOutLen - 1), 0, 1) : 0;
+          while (synPos < effOutLen) {
+            const coreIdx = synPos - padLeft;
+            const tNorm = noteOutLen > 1 ? clamp(coreIdx / (noteOutLen - 1), 0, 1) : 0;
             const sibAmt = sampleSibilantMask(note, tNorm);
             const rawShift = evaluateNotePitchOffset(note, tNorm, prevNote, nextNote) * (1 - sibAmt);
             // Smooth rapid frame-to-frame pitch jitter gently so shifts stay silky without stepping/stutter
-            const semitoneShift = clamp(lastShift * 0.28 + rawShift * 0.72, -24, 24);
+            const semitoneShift = clamp(lastShift * 0.24 + rawShift * 0.76, -24, 24);
             lastShift = semitoneShift;
             const pitchRatio = Math.pow(2, semitoneShift / 12);
 
-            const srcCenter = origStartIdx + tNorm * origLen;
+            const srcCenter = effOrigStart + (effOutLen > 1 ? synPos / (effOutLen - 1) : 0) * effOrigLen;
             const mIdx = findNearestMarkIndex(marks, srcCenter);
             const anaMark = marks[mIdx];
             const T0 = anaMark.period;
@@ -963,27 +1146,20 @@ export function renderEditedAudioBuffer(
             // Exact target pitch period (locks frequency to < 0.5 cent even on large drags!)
             const T_syn = Math.max(10, T0 / pitchRatio);
 
-            let halfWin: number;
-            let inGrainRate: number;
-
-            if (pitchRatio >= 1.0) {
-              // Upward shift: pure TD-PSOLA keeps inGrainRate = 1.0 (100% formant preservation!)
-              // Gently trim excessive overlap tail on huge upward shifts (+4..+24 st) to avoid mud
-              inGrainRate = 1.0;
-              const overlapTrim = pitchRatio > 1.25 ? Math.pow(1.25 / pitchRatio, 0.24) : 1.0;
-              halfWin = clamp(T0 * overlapTrim, T_syn * 1.04, T0 * 1.06);
-            } else {
-              // Downward shift: keep Hann window covering T_syn (zero amplitude gaps / buzz),
-              // while capping inGrainRate <= 1.12 * pitchRatio to eliminate ghost pitch & flutter.
-              inGrainRate = clamp(1.12 * pitchRatio, 0.48, 1.0);
-              halfWin = T_syn * 1.05;
-            }
+            // Smooth continuous grain-rate & window-width transition across pitchRatio = 1.0
+            // (eliminates subtle grain-width clicks when vibrato swings above & below target pitch!)
+            const inGrainRate = pitchRatio < 0.8928 ? clamp(1.12 * pitchRatio, 0.48, 1.0) : 1.0;
+            const overlapTrim = pitchRatio > 1.25 ? Math.pow(1.25 / pitchRatio, 0.22) : 1.0;
+            const downFrac = clamp((1.0 - pitchRatio) / 0.14, 0, 1);
+            const upHalf = clamp(T0 * overlapTrim, T_syn * 1.04, T0 * 1.06);
+            const downHalf = T_syn * 1.05;
+            const halfWin = upHalf * (1 - downFrac) + downHalf * downFrac;
 
             rateSum += inGrainRate;
             grainCount++;
 
             const iStart = Math.max(0, Math.ceil(synPos - halfWin));
-            const iEnd = Math.min(noteOutLen - 1, Math.floor(synPos + halfWin));
+            const iEnd = Math.min(effOutLen - 1, Math.floor(synPos + halfWin));
             const invHalfWin = 1 / Math.max(1, halfWin);
 
             for (let destIdx = iStart; destIdx <= iEnd; destIdx++) {
@@ -1002,12 +1178,12 @@ export function renderEditedAudioBuffer(
           avgInGrainRate = grainCount > 0 ? rateSum / grainCount : 1.0;
         } else {
           // Breathy / raspy / low-periodicity voiced note → phase-locked WSOLA fallback
-          renderWsolaNote(srcMono, localBuf, normBuf, origStartIdx, origLen, noteOutLen, sr, note, prevNote, nextNote);
+          renderWsolaNote(srcMono, localBuf, normBuf, effOrigStart, effOrigLen, effOutLen, sr, note, prevNote, nextNote);
         }
       }
 
       // Linear sum(win) normalization (NOT sqrt!) eliminates cyclic AM wobble & distortion
-      for (let i = 0; i < noteOutLen; i++) {
+      for (let i = 0; i < effOutLen; i++) {
         const n = normBuf[i];
         if (n > 0.05) {
           localBuf[i] /= n;
@@ -1016,12 +1192,22 @@ export function renderEditedAudioBuffer(
         }
       }
 
+      // Gentle 28 Hz DC blocker keeps pitch swings & vibrato clean
+      let dcX = 0;
+      let dcY = 0;
+      for (let i = 0; i < effOutLen; i++) {
+        const x = localBuf[i];
+        const y = x - dcX + dcR * dcY;
+        dcX = x;
+        dcY = y;
+        localBuf[i] = y;
+      }
+
       // Automatic formant compensation on large downward shifts + subtle warmth guard on huge upward shifts
       let autoFormantComp = 0;
       const isUnvoicedBlob = Boolean(note.isSibilant || note.isGap);
       if (!isUnvoicedBlob) {
         if (avgInGrainRate < 0.99) {
-          // Restore vocal brightness gently when hybrid cycle scaling lowered the effective formant
           autoFormantComp = clamp(-12 * Math.log2(avgInGrainRate) * 0.62, 0, 5.5);
         } else if (avgShift > 6.0) {
           autoFormantComp = clamp(-(avgShift - 6.0) * 0.14, -2.0, 0);
@@ -1040,34 +1226,44 @@ export function renderEditedAudioBuffer(
       }
     }
 
-    // Smooth raised-cosine crossfade envelope (min 4ms) prevents boundary clicks/stutter
-    const fadeSamples = Math.max(
+    // Separate left/right fade widths:
+    // - 0 on exact bypassed split seams (100% bit-exact!)
+    // - 2 * pad on overlapping edited split seams (complementary raised cosine: wA + wB === 1.0!)
+    // - smooth raised-cosine envelope on open boundaries (min 4ms)
+    const defaultFade = Math.max(
       Math.round(sr * 0.004),
       Math.min(Math.floor(noteOutLen * 0.25), Math.round((note.transitionMs / 1000) * sr))
     );
+    const fadeInSamples = exactBypassLeft ? 0 : padLeft > 0 ? padLeft * 2 : defaultFade;
+    const fadeOutSamples = exactBypassRight ? 0 : padRight > 0 ? padRight * 2 : defaultFade;
     const applyAttackShape = Math.abs(attackPct - 100) >= 6;
     const attackSamples = Math.round(sr * 0.045);
-    for (let i = 0; i < noteOutLen; i++) {
+
+    for (let i = 0; i < effOutLen; i++) {
       let env = 1;
-      if (i < fadeSamples) {
-        env = 0.5 * (1 - Math.cos((Math.PI * i) / fadeSamples));
-      } else if (i > noteOutLen - fadeSamples) {
-        env = 0.5 * (1 - Math.cos((Math.PI * (noteOutLen - i)) / fadeSamples));
+      if (fadeInSamples > 0 && i < fadeInSamples) {
+        env = 0.5 * (1 - Math.cos((Math.PI * i) / fadeInSamples));
+      } else if (fadeOutSamples > 0 && i > effOutLen - fadeOutSamples) {
+        env = 0.5 * (1 - Math.cos((Math.PI * (effOutLen - i)) / fadeOutSamples));
       }
+      const coreI = i - padLeft;
       let attackGain = 1;
-      if (applyAttackShape && i < attackSamples) {
-        const atkEnv = 1 - i / attackSamples;
+      if (applyAttackShape && coreI >= 0 && coreI < attackSamples) {
+        const atkEnv = 1 - coreI / attackSamples;
         const atkDb = ((attackPct - 100) / 100) * 6 * atkEnv * atkEnv;
         attackGain = dbToLinear(atkDb);
       }
-      const tNorm = noteOutLen > 1 ? i / (noteOutLen - 1) : 0;
+      const tNorm = noteOutLen > 1 ? clamp(coreI / (noteOutLen - 1), 0, 1) : 0;
       const sibAmt = sampleSibilantMask(note, tNorm);
       const sibGain =
         sibAmt > 0.001 && Math.abs(note.sibilantGainDb ?? 0) > 0.01
           ? dbToLinear((note.sibilantGainDb ?? 0) * sibAmt)
           : 1;
       const vibAmp = !note.isSibilant && !note.isGap && !hasCustomCurve ? evaluateVibratoAmpMod(note, tNorm) : 1;
-      out[outStartIdx + i] += localBuf[i] * linearGain * sibGain * attackGain * env * vibAmp;
+      const dest = effOutStart + i;
+      if (dest >= 0 && dest < outLen) {
+        out[dest] += localBuf[i] * linearGain * sibGain * attackGain * env * vibAmp;
+      }
     }
   }
 

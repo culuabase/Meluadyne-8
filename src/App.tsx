@@ -1032,15 +1032,22 @@ export default function App() {
     [handleNotesChange, notes, selectedIds, showNotice]
   );
 
-  // Apply synthesized tail vibrato to selected notes (or all notes if none selected)
+  // Apply synthesized tail vibrato (+ original modulation scaling) to selected notes (or all notes if none selected)
   const handleApplyVibrato = useCallback(
-    (params: VibratoParams) => {
+    (params: VibratoParams, origModPct?: number, preview = false) => {
       const targetAll = selectedIds.size === 0;
+      const clampedMod =
+        typeof origModPct === 'number' && Number.isFinite(origModPct)
+          ? clamp(Math.round(origModPct), 0, 200)
+          : undefined;
+      let firstAffected: PitchNote | null = null;
       const updated = notes.map((n) => {
         if (!targetAll && !selectedIds.has(n.id)) return n;
         if (n.isSibilant || n.isGap) return n;
+        if (!firstAffected) firstAffected = n;
         return {
           ...n,
+          modulationPct: clampedMod ?? n.modulationPct,
           vibrato: { ...params },
           // Clear customCurve override so the newly applied tail vibrato is heard immediately
           customCurve: undefined,
@@ -1048,16 +1055,40 @@ export default function App() {
       });
       handleNotesChange(
         updated,
-        true,
+        !preview,
         params.enabled && params.depthCents > 0 ? 'Chỉnh rung cuối chữ (Vibrato)' : 'Tắt rung cuối chữ'
       );
+
+      if (preview && firstAffected && sourceBufferRef.current) {
+        const target = firstAffected as PitchNote;
+        const ctx = ensureAudioContext();
+        stopPlayback();
+        const previewBuf = renderEditedAudioBuffer(ctx, sourceBufferRef.current, updated);
+        renderedBufferRef.current = previewBuf;
+        renderedDirtyRef.current = false;
+        const startAt = Math.max(0, target.start - 0.04);
+        const dur = Math.min(previewBuf.duration - startAt, Math.max(0.45, target.end - target.start + 0.16));
+        if (dur > 0.05) {
+          const srcNode = ctx.createBufferSource();
+          srcNode.buffer = previewBuf;
+          srcNode.connect(ctx.destination);
+          playbackSourceRef.current = srcNode;
+          srcNode.onended = () => {
+            if (playbackSourceRef.current === srcNode) playbackSourceRef.current = null;
+          };
+          srcNode.start(0, startAt, dur);
+        }
+        return;
+      }
+
+      const modSuffix = clampedMod !== undefined ? ` · gốc ${clampedMod}%` : '';
       showNotice(
         params.enabled && params.depthCents > 0
-          ? `Đã áp dụng vibrato (${params.depthCents}¢ · bắt đầu ${params.onsetPct}% · ${params.rateHz.toFixed(1)}Hz)`
-          : 'Đã tắt vibrato cuối chữ'
+          ? `Đã áp dụng vibrato (${params.depthCents}¢ · bắt đầu ${params.onsetPct}% · ${params.rateHz.toFixed(1)}Hz${modSuffix})`
+          : `Đã tắt vibrato tổng hợp${modSuffix}`
       );
     },
-    [handleNotesChange, notes, selectedIds, showNotice]
+    [ensureAudioContext, handleNotesChange, notes, selectedIds, showNotice, stopPlayback]
   );
 
   // Convert synthesized tail vibrato directly into draggable Vovious white circle nodes!

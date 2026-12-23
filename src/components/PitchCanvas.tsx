@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { resliceAdjacentNotes } from '../audio/pitchDetector';
 import {
   evaluateCustomCurveOffset,
   evaluateDisplayedMidi,
@@ -81,6 +82,7 @@ type DragKind =
   | 'draw-freehand'
   | 'drag-curve-node'
   | 'transition-smooth'
+  | 'move-split'
   | 'pan'
   | 'zoom-drag'
   | 'marquee'
@@ -109,6 +111,8 @@ interface DragState {
   altDown?: boolean;
   zoomAxisLock?: number;
   neighborSnapshots?: Map<string, PitchNote>;
+  splitLeftId?: string;
+  splitRightId?: string;
 }
 
 const MIN_PX_PER_SEC = 20;
@@ -536,6 +540,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       for (let i = 0; i < sorted.length - 1; i++) {
         const a = sorted[i];
         const b = sorted[i + 1];
+        if (a.isGap || b.isGap) continue;
         if (b.start - a.end > 0.12) continue;
         const seamX = (timeToScreenX(a.end) + timeToScreenX(b.start)) * 0.5;
         const cyA = midiToScreenY(a.targetMidi);
@@ -1505,35 +1510,65 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       ctx.restore();
     }
 
-    // Split (Cut) tool crisp vertical cut guide line OR Merge ("Gộp") highlight on existing adjacent seam
-    if (tool === 'split' && hoverMergeSeam) {
-      const sx = hoverMergeSeam.x;
-      const bandTop = Math.max(RULER_HEIGHT + 4, hoverMergeSeam.yMid - Math.max(24, pxPerSemitone * 1.35));
-      const bandBot = Math.min(h - 4, hoverMergeSeam.yMid + Math.max(24, pxPerSemitone * 1.35));
+    // Split (Cut) tool: draggable Melodyne-style separation boundary OR vertical cut guide line
+    const activeSplitDrag = dragRef.current && dragRef.current.kind === 'move-split' ? dragRef.current : null;
+    if (tool === 'split' && (hoverMergeSeam || activeSplitDrag)) {
+      let sx = hoverMergeSeam ? hoverMergeSeam.x : 0;
+      let yMid = hoverMergeSeam ? hoverMergeSeam.yMid : h * 0.5;
+      if (activeSplitDrag && activeSplitDrag.splitLeftId && activeSplitDrag.splitRightId) {
+        const ln = notes.find((n) => n.id === activeSplitDrag.splitLeftId);
+        const rn = notes.find((n) => n.id === activeSplitDrag.splitRightId);
+        if (ln && rn) {
+          sx = (timeToScreenX(ln.end) + timeToScreenX(rn.start)) * 0.5;
+          yMid = (midiToScreenY(ln.targetMidi) + midiToScreenY(rn.targetMidi)) * 0.5;
+        }
+      }
+      const bandTop = Math.max(RULER_HEIGHT + 4, yMid - Math.max(24, pxPerSemitone * 1.35));
+      const bandBot = Math.min(h - 4, yMid + Math.max(24, pxPerSemitone * 1.35));
       ctx.save();
-      ctx.fillStyle = 'rgba(16, 185, 129, 0.22)';
-      ctx.fillRect(sx - 9, bandTop, 18, bandBot - bandTop);
-      ctx.strokeStyle = '#10b981';
-      ctx.lineWidth = 2;
-      ctx.setLineDash([4, 3]);
+      ctx.fillStyle = activeSplitDrag ? 'rgba(230, 126, 50, 0.28)' : 'rgba(230, 126, 50, 0.18)';
+      ctx.fillRect(sx - 8, bandTop, 16, bandBot - bandTop);
+      ctx.strokeStyle = '#e67e32';
+      ctx.lineWidth = activeSplitDrag ? 2.2 : 1.8;
       ctx.beginPath();
       ctx.moveTo(sx, bandTop);
       ctx.lineTo(sx, bandBot);
       ctx.stroke();
-      ctx.setLineDash([]);
-      const badgeW = 36;
-      const badgeH = 18;
-      const bx = sx - badgeW * 0.5;
-      const by = Math.max(RULER_HEIGHT + 4, bandTop - badgeH - 2);
-      ctx.fillStyle = '#059669';
-      ctx.fillRect(bx, by, badgeW, badgeH);
-      ctx.font = '600 10px "Inter", sans-serif';
-      ctx.fillStyle = '#ffffff';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('Gộp', sx, by + badgeH * 0.5 + 0.5);
-      ctx.textAlign = 'start';
-      ctx.textBaseline = 'alphabetic';
+
+      // Left / right chevron arrows signifying draggable cut boundary (Melodyne Note Separation feel)
+      ctx.fillStyle = '#e67e32';
+      ctx.beginPath();
+      ctx.moveTo(sx - 3.5, yMid - 4);
+      ctx.lineTo(sx - 8.5, yMid);
+      ctx.lineTo(sx - 3.5, yMid + 4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(sx + 3.5, yMid - 4);
+      ctx.lineTo(sx + 8.5, yMid);
+      ctx.lineTo(sx + 3.5, yMid + 4);
+      ctx.closePath();
+      ctx.fill();
+
+      if (!activeSplitDrag) {
+        const badgeText = 'Dời · Đúp: Gộp';
+        ctx.font = '600 9.5px "Inter", sans-serif';
+        const badgeW = Math.ceil(ctx.measureText(badgeText).width) + 12;
+        const badgeH = 17;
+        const bx = sx - badgeW * 0.5;
+        const by = Math.max(RULER_HEIGHT + 4, bandTop - badgeH - 3);
+        ctx.fillStyle = 'rgba(23, 25, 31, 0.88)';
+        ctx.fillRect(bx, by, badgeW, badgeH);
+        ctx.strokeStyle = 'rgba(230, 126, 50, 0.85)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(bx + 0.5, by + 0.5, badgeW - 1, badgeH - 1);
+        ctx.fillStyle = '#f8fafc';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badgeText, sx, by + badgeH * 0.5 + 0.5);
+        ctx.textAlign = 'start';
+        ctx.textBaseline = 'alphabetic';
+      }
       ctx.restore();
     } else {
       for (const note of notes) {
@@ -2115,7 +2150,58 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       }
     }
 
-    // Split tool requires double-click to cut or merge (single click only selects).
+    // Melodyne Note Separation Tool: grab & drag an existing boundary horizontally (zero audio change!),
+    // double-click a boundary to merge, or double-click a note body to split.
+    if (tool === 'split') {
+      const seamHit = findAdjacentSeamAt(x, y);
+      if (seamHit) {
+        const leftNote = notes.find((n) => n.id === seamHit.leftId);
+        const rightNote = notes.find((n) => n.id === seamHit.rightId);
+        if (leftNote && rightNote) {
+          onSelectNotes(new Set([leftNote.id, rightNote.id]));
+          const snapshot = new Map<string, PitchNote>([
+            [
+              leftNote.id,
+              {
+                ...leftNote,
+                contour: leftNote.contour.map((p) => ({ ...p })),
+                waveformPeaks: [...leftNote.waveformPeaks],
+                sibilantMask: leftNote.sibilantMask ? [...leftNote.sibilantMask] : undefined,
+                customCurve: leftNote.customCurve ? leftNote.customCurve.map((p) => ({ ...p })) : undefined,
+              },
+            ],
+            [
+              rightNote.id,
+              {
+                ...rightNote,
+                contour: rightNote.contour.map((p) => ({ ...p })),
+                waveformPeaks: [...rightNote.waveformPeaks],
+                sibilantMask: rightNote.sibilantMask ? [...rightNote.sibilantMask] : undefined,
+                customCurve: rightNote.customCurve ? rightNote.customCurve.map((p) => ({ ...p })) : undefined,
+              },
+            ],
+          ]);
+          dragRef.current = {
+            kind: 'move-split',
+            startX: x,
+            startY: y,
+            pointerX: x,
+            pointerY: y,
+            startScrollLeft: scrollLeft,
+            startScrollTop: scrollTop,
+            initialNotes: snapshot,
+            primaryId: leftNote.id,
+            fineMode: e.altKey,
+            lastAuditionMidi: null,
+            hasMutated: false,
+            splitLeftId: leftNote.id,
+            splitRightId: rightNote.id,
+          };
+          return;
+        }
+      }
+    }
+
     const hit = hitTestNote(x, y);
 
     if (hit) {
@@ -2471,6 +2557,32 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           x: x + 16,
           y: y - 20,
           text: `${midiToNoteName(absMidi)} (${offset >= 0 ? '+' : ''}${Math.round(offset * 100)}¢)${fine ? ' [Fine]' : e.shiftKey ? ' [Snap]' : ''}`,
+        });
+      }
+      return;
+    }
+
+    if (drag.kind === 'move-split') {
+      if (Math.abs(dx) < 2 && !drag.hasMutated) return;
+      const leftId = drag.splitLeftId;
+      const rightId = drag.splitRightId;
+      const leftInit = leftId ? drag.initialNotes.get(leftId) : undefined;
+      const rightInit = rightId ? drag.initialNotes.get(rightId) : undefined;
+      if (leftInit && rightInit) {
+        drag.hasMutated = true;
+        const targetTime = screenXToTime(x);
+        const [nextLeft, nextRight] = resliceAdjacentNotes(leftInit, rightInit, targetTime, 0.04);
+        const updated = notes.map((n) => {
+          if (n.id === leftId) return nextLeft;
+          if (n.id === rightId) return nextRight;
+          return n;
+        });
+        lastMutatedNotesRef.current = updated;
+        onNotesChange(updated, false);
+        setDragLabel({
+          x: x + 16,
+          y: y - 22,
+          text: `Chỗ cắt: ${nextLeft.end.toFixed(2)}s · ${midiToNoteName(nextLeft.targetMidi)} → ${midiToNoteName(nextRight.targetMidi)}`,
         });
       }
       return;
@@ -2960,6 +3072,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         'draw-freehand': 'Vẽ đường cao độ',
         'drag-curve-node': 'Chỉnh điểm cao độ',
         'transition-smooth': 'Làm mềm chuyển nốt',
+        'move-split': 'Dời chỗ cắt nốt',
         pan: '',
         'zoom-drag': '',
         marquee: '',
@@ -3188,8 +3301,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     ? 'grabbing'
     : showPitchBlobCursor || showTransitionCursor
       ? 'none'
-      : tool === 'split' && hoverMergeSeam
-        ? 'pointer'
+      : (tool === 'split' && hoverMergeSeam) || dragRef.current?.kind === 'move-split'
+        ? 'col-resize'
         : hoveredNode
           ? 'ns-resize'
           : tool === 'draw' && hoveredCurveInsert

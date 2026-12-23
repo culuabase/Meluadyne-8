@@ -1,8 +1,8 @@
 # MeLửa-dyne studio — AI Handoff Guide
 
-> **Current Version**: `v1.2.14`  
-> **Plugin Code**: `ML35`  
-> **Bundle Slug**: `v1214`  
+> **Current Version**: `v1.2.15`  
+> **Plugin Code**: `ML36`  
+> **Bundle Slug**: `v1215`  
 > **Repository**: `https://github.com/culuabase/Meluadyne-7`
 
 Use this file to resume work seamlessly with **any** AI assistant. Read this before editing code.
@@ -65,6 +65,19 @@ Every `PitchNote` falls into one of three categories:
 ---
 
 ## 4. Changelog (Recent Sessions)
+
+### v1.2.15 (2026-12-22)
+- **Upgraded TD-PSOLA / WSOLA note sound quality & seamless split boundaries** (`src/audio/renderer.ts`):
+  - Bidirectional clean-anchor pitch-mark locking from highest-energy voiced midpoint with period smoothing (removes attack glitches and cyclic buzz).
+  - Smooth continuous `inGrainRate` and `halfWin` blending across `pitchRatio = 1.0`, gentle 28 Hz DC blocker, and 256-sample fine ±1 phase-aligned WSOLA overlap.
+  - Bit-exact zero-fade continuity across untouched split boundaries (`exactBypassLeft/Right`) and symmetric overlapping raised-cosine crossfading across edited split boundaries (`padLeft/padRight`), fixing the fade-to-zero dip/stutter at cuts.
+  - Copied uncovered unvoiced regions at exact `1.0` gain (instead of `0.96`).
+- **Upgraded Vibrato tool DSP & UI** (`src/audio/renderer.ts`, `src/components/TopBar.tsx`, `src/App.tsx`):
+  - Replaced unstable `elapsedSec * rateMod` phase math with bounded integrated phase modulation shared identically between pitch vibrato and diaphragm amplitude swell (`evaluateVibratoState`), plus gentle duration scaling for short notes.
+  - Added **Rung gốc bản thu (Modulation %)** slider (`0..200%`), active preset highlighting (incl. new **`Phẳng`** preset), accurate original+vibrato SVG preview scaled to the selected note's duration, and instant **`Nghe thử`** audition button.
+- **Added Melodyne-style draggable Note Separation boundary** (`src/audio/pitchDetector.ts`, `src/components/PitchCanvas.tsx`):
+  - Added `resliceAdjacentNotes` (and raised contour clamp to `±18 st` + amplitude-weighted pitch centering) to recompute both adjacent blobs smoothly from an immutable snapshot while keeping underlying audio unchanged.
+  - Dragging any seam with the Split tool shows amber `◄ | ►` handle + live pitch-transition label (`Chỗ cắt: t · LeftNote → RightNote`), uses `col-resize` cursor, does not trigger audition sound, and preserves double-click merge (`Đúp: Gộp`).
 
 ### v1.2.14 (2026-12-22)
 - **Synced full coalescing pass & `isGap` blank blobs to C++ VST3** (`Source/PitchEngine.h`, `Source/PitchEngine.cpp`, `Source/AraDocument.cpp`, `Source/PluginEditor.cpp`, mirrored identically to `vst3/Source/`):

@@ -79,7 +79,7 @@ interface MelodyneToolbarProps {
   onApplyPitchMacro: (centerPct: number, driftPct: number, snap: boolean) => void;
   onApplyTimeMacro: (quantizePct: number) => void;
   onApplyLevelingMacro: (softBoostPct: number, loudCutPct: number, sibilantDb: number) => void;
-  onApplyVibrato: (params: VibratoParams) => void;
+  onApplyVibrato: (params: VibratoParams, origModPct?: number, preview?: boolean) => void;
   onBakeVibratoToDraw: (params: VibratoParams) => void;
   onExportWav: () => void;
   onOpenVstExport: () => void;
@@ -168,6 +168,9 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
     }
     return DEFAULT_VIBRATO_PARAMS;
   });
+  const [vibOrigModPct, setVibOrigModPct] = useState<number>(() =>
+    typeof macroDefaults.vibOrigModPct === 'number' ? macroDefaults.vibOrigModPct : 45
+  );
 
   useEffect(() => {
     try {
@@ -181,12 +184,13 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
           loudCutPct,
           sibilantDb,
           vibParams,
+          vibOrigModPct,
         })
       );
     } catch {
       // Ignore storage quota errors
     }
-  }, [loudCutPct, pitchCenter, pitchDrift, sibilantDb, softBoostPct, timeQuant, vibParams]);
+  }, [loudCutPct, pitchCenter, pitchDrift, sibilantDb, softBoostPct, timeQuant, vibOrigModPct, vibParams]);
 
   useEffect(() => {
     setBpmDraft(String(bpm));
@@ -778,47 +782,79 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
         </div>
       )}
       {openMacro === 'vibrato' && (() => {
+        const refNote = selectedNotes.find((n) => !n.isGap && !n.isSibilant) ?? null;
+        const previewDur = refNote ? Math.max(0.24, refNote.end - refNote.start) : 1.4;
         const previewNote = {
-          id: selectedNotes[0]?.id ?? 'preview',
+          id: refNote?.id ?? 'preview',
           start: 0,
-          end: 1.4,
+          end: previewDur,
           vibrato: vibParams,
         };
+        const origContour = refNote?.contour ?? [];
+        const sampleOrigDelta = (tNorm: number): number => {
+          if (origContour.length === 0) return 0;
+          const pos = tNorm * (origContour.length - 1);
+          const i0 = Math.floor(pos);
+          const i1 = Math.min(origContour.length - 1, i0 + 1);
+          const frac = pos - i0;
+          return origContour[i0].origDelta * (1 - frac) + origContour[i1].origDelta * frac;
+        };
         const pts: string[] = [];
-        const samples = 96;
+        const origPts: string[] = [];
+        const samples = 104;
+        const origScale = vibOrigModPct / 100;
         for (let i = 0; i <= samples; i++) {
           const t = i / samples;
+          const origD = sampleOrigDelta(t);
           const off = evaluateTailVibratoOffset(previewNote, t);
           const x = 6 + t * 308;
-          const y = 32 - off * 19;
+          const yOrig = 32 - origD * 14;
+          const y = 32 - (origD * origScale + off) * 14;
+          if (origContour.length > 0) {
+            origPts.push(`${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${Math.max(4, Math.min(60, yOrig)).toFixed(1)}`);
+          }
           pts.push(`${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${Math.max(4, Math.min(60, y)).toFixed(1)}`);
         }
         const onsetX = 6 + (vibParams.onsetPct / 100) * 308;
+        const activePresetId = VIBRATO_PRESETS.find(
+          (p) =>
+            p.params.enabled === vibParams.enabled &&
+            p.params.depthCents === vibParams.depthCents &&
+            p.params.onsetPct === vibParams.onsetPct &&
+            Math.abs(p.params.rateHz - vibParams.rateHz) < 0.05 &&
+            (p.suggestedOrigModPct === undefined || p.suggestedOrigModPct === vibOrigModPct)
+        )?.id;
 
         return (
-          <div className="absolute left-1/2 -translate-x-1/2 top-full mt-1.5 z-50 w-[344px] rounded-[3px] border border-[#3c414d] bg-[#1e2026] p-4 shadow-2xl space-y-3 text-[#e6e8ec]">
+          <div className="absolute left-1/2 -translate-x-1/2 top-full mt-1.5 z-50 w-[354px] rounded-[3px] border border-[#3c414d] bg-[#1e2026] p-4 shadow-2xl space-y-3 text-[#e6e8ec]">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Waves className="w-3.5 h-3.5 text-[#e67e32]" />
-                <h3 className="text-xs font-semibold text-white">Chỉnh rung cuối chữ (Vibrato)</h3>
+                <h3 className="text-xs font-semibold text-white">Chỉnh rung nốt (Vibrato)</h3>
               </div>
               <span className="text-[10.5px] font-mono text-[#8b92a1]">{scopeLabel}</span>
             </div>
 
-            {/* Live Vovious-style curve preview */}
+            {/* Live curve preview: dashed original contour + solid resulting vibrato curve */}
             <div className="relative rounded-[2px] border border-[#313643] bg-[#2a2930] overflow-hidden">
               <svg viewBox="0 0 320 64" className="w-full h-[64px] block">
-                {/* Horizontal grid */}
                 <line x1="0" y1="32" x2="320" y2="32" stroke="rgba(255,255,255,0.12)" strokeWidth="1" />
                 <line x1="0" y1="13" x2="320" y2="13" stroke="rgba(255,255,255,0.06)" strokeWidth="1" />
                 <line x1="0" y1="51" x2="320" y2="51" stroke="rgba(255,255,255,0.06)" strokeWidth="1" />
-                {/* Stylized magenta vocal note blob */}
                 <path
                   d="M6,32 C14,22 25,22 60,24 L265,24 C290,24 304,27 314,32 C304,37 290,40 265,40 L60,40 C25,42 14,42 6,32 Z"
                   fill="#b8008d"
-                  fillOpacity="0.65"
+                  fillOpacity="0.58"
                 />
-                {/* Onset delay marker */}
+                {origPts.length > 1 && (
+                  <path
+                    d={origPts.join(' ')}
+                    fill="none"
+                    stroke="rgba(255, 209, 102, 0.55)"
+                    strokeWidth="1.2"
+                    strokeDasharray="3 2"
+                  />
+                )}
                 <line
                   x1={onsetX}
                   y1="4"
@@ -831,12 +867,14 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
                 <text x={Math.min(268, onsetX + 4)} y="12" fill="#ffd166" fontSize="8.5" fontFamily="monospace">
                   {vibParams.onsetPct}%
                 </text>
-                {/* Live vibrato pitch line */}
+                <text x="313" y="59" textAnchor="end" fill="rgba(255,255,255,0.55)" fontSize="8" fontFamily="monospace">
+                  {previewDur.toFixed(2)}s
+                </text>
                 <path
                   d={pts.join(' ')}
                   fill="none"
                   stroke="#ffffff"
-                  strokeWidth="1.8"
+                  strokeWidth="1.9"
                   strokeLinecap="round"
                   strokeLinejoin="round"
                 />
@@ -845,22 +883,50 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
 
             {/* Quick vocal vibrato presets */}
             <div className="flex flex-wrap gap-1">
-              {VIBRATO_PRESETS.map((preset) => (
-                <button
-                  key={preset.id}
-                  onClick={() => setVibParams(preset.params)}
-                  className="px-2 py-1 rounded-[2px] border border-[#3a3f4d] bg-[#262a33] text-[10.5px] text-[#cfd4de] hover:border-[#e67e32] hover:text-white transition-colors"
-                >
-                  {preset.label}
-                </button>
-              ))}
+              {VIBRATO_PRESETS.map((preset) => {
+                const isAct = activePresetId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    onClick={() => {
+                      setVibParams(preset.params);
+                      if (preset.suggestedOrigModPct !== undefined) {
+                        setVibOrigModPct(preset.suggestedOrigModPct);
+                      }
+                    }}
+                    className={`px-2 py-1 rounded-[2px] border text-[10.5px] transition-colors ${
+                      isAct
+                        ? 'border-[#e67e32] bg-[#e67e32]/20 text-white font-semibold'
+                        : 'border-[#3a3f4d] bg-[#262a33] text-[#cfd4de] hover:border-[#e67e32] hover:text-white'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
             </div>
 
             {/* Sliders */}
-            <div className="space-y-2.5 pt-0.5">
+            <div className="space-y-2 pt-0.5">
               <div className="space-y-0.5">
                 <div className="flex justify-between text-[11px]">
-                  <span className="text-[#a4abba]">Cường độ rung (Depth)</span>
+                  <span className="text-[#a4abba]">Rung gốc bản thu (Modulation)</span>
+                  <span className="font-mono tabular-nums text-white">{vibOrigModPct}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={200}
+                  step={5}
+                  value={vibOrigModPct}
+                  onChange={(e) => setVibOrigModPct(Number(e.target.value))}
+                  className="studio-slider w-full"
+                />
+              </div>
+
+              <div className="space-y-0.5">
+                <div className="flex justify-between text-[11px]">
+                  <span className="text-[#a4abba]">Cường độ rung thêm (Depth)</span>
                   <span className="font-mono tabular-nums text-white">{vibParams.depthCents}¢</span>
                 </div>
                 <input
@@ -868,7 +934,7 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
                   min={0}
                   max={140}
                   value={vibParams.depthCents}
-                  onChange={(e) => setVibParams((p) => ({ ...p, enabled: Number(e.target.value) > 0, depthCents: Number(e.target.value) }))}
+                  onChange={(e) => setVibParams((p) => ({ ...p, enabled: Number(e.target.value) > 0 || Math.abs(p.tailDropCents) > 0, depthCents: Number(e.target.value) }))}
                   className="studio-slider w-full"
                 />
               </div>
@@ -927,7 +993,7 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
                   </div>
                   <input
                     type="range"
-                    min={5}
+                    min={8}
                     max={100}
                     value={vibParams.fadeInPct}
                     onChange={(e) => setVibParams((p) => ({ ...p, fadeInPct: Number(e.target.value) }))}
@@ -953,27 +1019,30 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#2d323e]">
+            <div className="flex items-center justify-between gap-1.5 pt-1.5 border-t border-[#2d323e]">
               <button
                 onClick={() => {
                   onBakeVibratoToDraw({ ...vibParams, enabled: true });
                   setOpenMacro(null);
                 }}
-                className="px-2.5 py-1.5 rounded-[2px] border border-[#495062] bg-[#2a2e38] text-[11px] font-medium text-[#f2f4f7] hover:border-white transition-colors"
+                className="px-2 py-1.5 rounded-[2px] border border-[#495062] bg-[#2a2e38] text-[10.5px] font-medium text-[#f2f4f7] hover:border-white transition-colors"
                 title="Chuyển đường rung thành các nút tròn trắng kiểu Vovious để kéo chỉnh từng nhịp rung"
               >
-                Vẽ line (Vovious)
+                Vẽ line
               </button>
               <div className="flex items-center gap-1.5">
                 <button
-                  onClick={() => setOpenMacro(null)}
-                  className="px-2.5 py-1.5 rounded-[2px] text-[11px] text-[#9aa1b0] hover:text-white"
+                  onClick={() => {
+                    onApplyVibrato(vibParams, vibOrigModPct, true);
+                  }}
+                  className="px-2.5 py-1.5 rounded-[2px] border border-[#e67e32]/70 bg-[#e67e32]/15 text-[10.5px] font-medium text-[#ffd6b3] hover:bg-[#e67e32]/30 transition-colors"
+                  title="Áp dụng và nghe thử ngay nốt đang chọn"
                 >
-                  Đóng
+                  Nghe thử
                 </button>
                 <button
                   onClick={() => {
-                    onApplyVibrato(vibParams);
+                    onApplyVibrato(vibParams, vibOrigModPct, false);
                     setOpenMacro(null);
                   }}
                   className="px-3 py-1.5 rounded-[2px] bg-[#e67e32] text-[#131417] text-[11px] font-semibold hover:bg-[#f09045]"

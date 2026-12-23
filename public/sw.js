@@ -1,4 +1,4 @@
-const CACHE_NAME = 'meluadyne-offline-v1.2.14';
+const CACHE_NAME = 'meluadyne-offline-v1.2.15';
 const CORE_ASSETS = ['/', '/index.html', '/manifest.webmanifest', '/icon.svg', '/pwa-192x192.png', '/pwa-512x512.png', '/apple-touch-icon.png'];
 
 self.addEventListener('install', (event) => {

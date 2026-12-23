@@ -503,7 +503,7 @@ export const MelodyneMenuBar: React.FC<MelodyneMenuBarProps> = ({
                 <p>Space (tắt Solo): Phát chung nhạc</p>
                 <p>Space (bật S): Nghe riêng vocal</p>
                 <p>Nhấn đúp vùng trống: Phát / Dừng tại điểm đó</p>
-                <p>Công cụ Cắt: Nhấn đúp để cắt hoặc gộp</p>
+                <p>Công cụ Cắt: Kéo ranh giới để dời · Đúp để cắt/gộp</p>
                 <p>Đè chuột phải + kéo: chọn công cụ nhanh</p>
                 <p>Alt + kéo: chỉnh mịn cents</p>
                 <p>
@@ -536,7 +536,7 @@ export const MelodyneMenuBar: React.FC<MelodyneMenuBarProps> = ({
             isClassic ? 'text-[#727885]' : 'text-[#6b7280]'
           }`}
         >
-          v1.2.14
+          v1.2.15
         </span>
       </div>
     </div>
